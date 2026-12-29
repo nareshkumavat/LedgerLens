@@ -164,12 +164,16 @@ def build_match_groups(
             method = None
             score = None
             group_status = "unmatched"
+            identity_ambiguous = False
         else:
             method = invoice_pair.method if invoice_pair is not None else None
             score = invoice_pair.score if invoice_pair is not None else None
             needs_review = (
                 invoice_pair is not None and invoice_pair.status == "needs_review"
             ) or (grn_pair is not None and grn_pair.status == "needs_review")
+            identity_ambiguous = (
+                invoice_pair is not None and invoice_pair.identity_ambiguous
+            ) or (grn_pair is not None and grn_pair.identity_ambiguous)
             group_status = "needs_review" if needs_review else "auto"
         groups.append(
             MatchedGroup(
@@ -181,6 +185,7 @@ def build_match_groups(
                 method=method,
                 score=score,
                 group_status=group_status,
+                identity_ambiguous=identity_ambiguous,
             )
         )
     # Extra invoice lines with no PO match.

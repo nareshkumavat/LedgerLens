@@ -97,6 +97,7 @@ class MatchedGroup:
     method: str | None = None
     score: str | None = None
     group_status: str = "auto"  # auto / needs_review / unmatched
+    identity_ambiguous: bool | None = None
 
 
 @dataclass(frozen=True)

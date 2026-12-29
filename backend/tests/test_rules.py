@@ -572,3 +572,623 @@ def test_explanations_are_deterministic_and_use_safe_wording():
             ):
                 if value:
                     assert value.lstrip("-") in first
+
+
+def test_missing_grn_unit_and_qty_attribute_to_grn_role():
+    # Missing GRN unit only -> attributed to "grn".
+    po = _line("po", 1, unit="NOS")
+    grn = _line("grn", 2, unit="")
+    inv = _line("invoice", 3, unit="NOS")
+    docs = {
+        "po": _doc("po", [po]),
+        "grn": _doc("grn", [grn]),
+        "invoice": _doc("invoice", [inv]),
+    }
+    res_unit = run_rules(docs, [_group(po, grn, inv)])
+    assert _rule_ids(res_unit) == ["missing_line_value"]
+    unit_finding = res_unit.findings[0]
+    assert unit_finding.compared_values["document_role"] == "grn"
+    assert unit_finding.compared_values["grn_unit"] is None
+    assert "on the grn line" in render_explanation(
+        unit_finding.wording_key, unit_finding.compared_values
+    )
+    assert {item["role"] for item in unit_finding.evidence} == {"po", "grn", "invoice"}
+
+    # Missing PO unit only -> still attributed to "po".
+    po_no_unit = _line("po", 1, unit="")
+    grn_ok = _line("grn", 2, unit="NOS")
+    res_po_unit = run_rules(
+        {
+            "po": _doc("po", [po_no_unit]),
+            "grn": _doc("grn", [grn_ok]),
+            "invoice": _doc("invoice", [inv]),
+        },
+        [_group(po_no_unit, grn_ok, inv)],
+    )
+    assert res_po_unit.findings[0].compared_values["document_role"] == "po"
+
+    # Missing invoice unit only -> still attributed to "invoice".
+    inv_no_unit = _line("invoice", 3, unit="")
+    res_inv_unit = run_rules(
+        {
+            "po": _doc("po", [po]),
+            "grn": _doc("grn", [grn_ok]),
+            "invoice": _doc("invoice", [inv_no_unit]),
+        },
+        [_group(po, grn_ok, inv_no_unit)],
+    )
+    assert res_inv_unit.findings[0].compared_values["document_role"] == "invoice"
+
+    # Missing GRN accepted_qty only -> attributed to "grn".
+    grn_no_qty = _line("grn", 2, qty=None, unit="NOS")
+    res_qty = run_rules(
+        {
+            "po": _doc("po", [po]),
+            "grn": _doc("grn", [grn_no_qty]),
+            "invoice": _doc("invoice", [inv]),
+        },
+        [_group(po, grn_no_qty, inv)],
+    )
+    missing_qty_findings = [f for f in res_qty.findings if f.rule_id == "missing_line_value"]
+    assert len(missing_qty_findings) == 1
+    qty_finding = missing_qty_findings[0]
+    assert qty_finding.compared_values["document_role"] == "grn"
+    assert qty_finding.compared_values["missing_fields"] == ["grn accepted quantity"]
+    assert "on the grn line" in render_explanation(
+        qty_finding.wording_key, qty_finding.compared_values
+    )
+
+
+def test_description_match_with_incompatible_units_reports_incompatible_units_and_keeps_line_arithmetic():
+    from app.services.reconcile import build_match_groups
+
+    po = _line(
+        "po", 1, sku=None, description="Copper Wire 2.5 sq mm", unit="MTR", qty="10", price="100.00"
+    )
+    grn = _line(
+        "grn", 2, sku=None, description="Copper Wire 2.5 sq mm", unit="MTR", qty="10", price="100.00"
+    )
+    # Different unit (BOX) + higher qty & price + its own line arithmetic error (12*120=1440 vs 1500).
+    inv = _line(
+        "invoice",
+        3,
+        sku=None,
+        description="Copper Wire 2.5 sq mm",
+        unit="BOX",
+        qty="12",
+        price="120.00",
+        amount="1500.00",
+    )
+    docs = {
+        "po": _doc("po", [po]),
+        "grn": _doc("grn", [grn]),
+        "invoice": _doc("invoice", [inv]),
+    }
+    groups = build_match_groups([po], [grn], [inv], fuzzy_threshold=80.0, fuzzy_margin=5.0)
+    assert len(groups) == 1
+    assert groups[0].method == "desc_exact"
+    assert groups[0].group_status == "needs_review"
+
+    result = run_rules(docs, groups)
+    rules = _rule_ids(result)
+    assert "incompatible_units" in rules
+    assert "ambiguous_item_match" not in rules
+    # Never compare quantities or cross-document unit prices across incompatible units.
+    assert "quantity_exceeds_received" not in rules
+    assert "quantity_exceeds_ordered" not in rules
+    assert "unit_price_mismatch" not in rules
+    # Independent within-document arithmetic check MUST still run.
+    assert "line_amount_arithmetic_error" in rules
+    arith = next(f for f in result.findings if f.rule_id == "line_amount_arithmetic_error")
+    assert arith.compared_values["document_role"] == "invoice"
+    assert arith.compared_values["expected_line_amount"] == "1440.00"
+    assert arith.compared_values["line_amount"] == "1500.00"
+
+
+def test_ambiguous_match_with_incompatible_units_stays_ambiguous():
+    from app.services.reconcile import build_match_groups
+
+    po1 = _line("po", 1, sku=None, description="SS Washer M10", unit="NOS", row=0)
+    po2 = _line("po", 2, sku=None, description="SS Washer M10", unit="NOS", row=1)
+    grn1 = _line("grn", 3, sku=None, description="SS Washer M10", unit="NOS", row=0)
+    grn2 = _line("grn", 4, sku=None, description="SS Washer M10", unit="NOS", row=1)
+    inv1 = _line("invoice", 5, sku=None, description="SS Washer M10", unit="BOX", row=0)
+    inv2 = _line("invoice", 6, sku=None, description="SS Washer M10", unit="BOX", row=1)
+    docs = {
+        "po": _doc("po", [po1, po2]),
+        "grn": _doc("grn", [grn1, grn2]),
+        "invoice": _doc("invoice", [inv1, inv2]),
+    }
+    groups = build_match_groups(
+        [po1, po2], [grn1, grn2], [inv1, inv2], fuzzy_threshold=80.0, fuzzy_margin=5.0
+    )
+    result = run_rules(docs, groups)
+    assert result.status == "Needs review"
+    assert _rule_ids(result) == ["ambiguous_item_match", "ambiguous_item_match"]
+
+
+def test_compatible_units_description_match_reconciles_normally():
+    from app.services.reconcile import build_match_groups
+
+    po = _line(
+        "po", 1, sku=None, description="Stainless Steel Rod 12 mm", unit="KG", qty="100", price="250.00"
+    )
+    grn = _line(
+        "grn", 2, sku=None, description="SS Rod 12mm", unit="KG", qty="95", price="250.00"
+    )
+    inv = _line(
+        "invoice", 3, sku=None, description="SS Rod 12mm", unit="KG", qty="100", price="250.00"
+    )
+    docs = {
+        "po": _doc("po", [po]),
+        "grn": _doc("grn", [grn]),
+        "invoice": _doc("invoice", [inv]),
+    }
+    groups = build_match_groups([po], [grn], [inv], fuzzy_threshold=80.0, fuzzy_margin=5.0)
+    assert len(groups) == 1
+    assert groups[0].group_status == "auto"
+    result = run_rules(docs, groups)
+    assert result.status == "Discrepancy"
+    assert _rule_ids(result) == ["quantity_exceeds_received"]
+    assert result.findings[0].potentially_affected_amount == "1250.00"
+
+
+def test_missing_grn_line_po_vs_invoice_quantity_checks():
+    def _run(po_qty: str, inv_qty: str, *, po_price="250.00", inv_price="250.00", unit_inv="KG", inv_amount=None):
+        po = _line("po", 1, unit="KG", qty=po_qty, price=po_price)
+        inv = _line("invoice", 2, unit=unit_inv, qty=inv_qty, price=inv_price, amount=inv_amount)
+        docs = {"po": _doc("po", [po]), "grn": _doc("grn", []), "invoice": _doc("invoice", [inv])}
+        return run_rules(docs, [_group(po, None, inv)])
+
+    # Equal: only missing_grn_line.
+    equal = _run("100", "100")
+    assert equal.status == "Needs review"
+    assert _rule_ids(equal) == ["missing_grn_line"]
+
+    # Less than PO: only missing_grn_line.
+    less = _run("100", "80")
+    assert less.status == "Needs review"
+    assert _rule_ids(less) == ["missing_grn_line"]
+
+    # Greater than PO: missing_grn_line preserved + quantity_exceeds_ordered detected.
+    greater = _run("100", "120")
+    assert greater.status == "Discrepancy"
+    by_rule = {f.rule_id: f for f in greater.findings}
+    assert set(by_rule) == {"missing_grn_line", "quantity_exceeds_ordered"}
+    q = by_rule["quantity_exceeds_ordered"]
+    assert q.compared_values == {
+        "ordered_qty": "100",
+        "accepted_qty": None,
+        "invoiced_qty": "120",
+        "difference": "20",
+        "grn_line_present": False,
+    }
+    assert q.potentially_affected_amount == "5000.00"
+    assert by_rule["missing_grn_line"].potentially_affected_amount is None
+
+    # Greater than PO + price mismatch: single-count exposure (no double counting).
+    both = _run("100", "120", po_price="250.00", inv_price="260.00")
+    by_rule = {f.rule_id: f for f in both.findings}
+    assert set(by_rule) == {"missing_grn_line", "quantity_exceeds_ordered", "unit_price_mismatch"}
+    # 120 * 260 - 100 * 250 = 31200 - 25000 = 6200.00 once.
+    assert by_rule["quantity_exceeds_ordered"].potentially_affected_amount == "6200.00"
+    assert by_rule["unit_price_mismatch"].potentially_affected_amount is None
+    assert (
+        by_rule["unit_price_mismatch"].compared_values["amount_reported_under"]
+        == "quantity_exceeds_ordered"
+    )
+    total = sum(
+        Decimal(f.potentially_affected_amount)
+        for f in both.findings
+        if f.potentially_affected_amount is not None
+    )
+    assert total == Decimal("6200.00")
+
+    # Missing GRN line + incompatible units: block cross-doc qty/price, keep independent arithmetic.
+    incompat = _run("100", "120", unit_inv="BOX", inv_amount="31000.00")
+    assert incompat.status == "Discrepancy"
+    rules = _rule_ids(incompat)
+    assert "missing_grn_line" in rules
+    assert "incompatible_units" in rules
+    assert "quantity_exceeds_ordered" not in rules
+    assert "unit_price_mismatch" not in rules
+    assert "line_amount_arithmetic_error" in rules
+
+
+def test_missing_value_explanation_wording_avoids_none():
+    # 1. Missing GRN document.
+    docs_missing_doc, groups_missing_doc = _clean_case(grn_present=False)
+    res_missing_doc = run_rules(docs_missing_doc, groups_missing_doc)
+    assert res_missing_doc.status == "Incomplete"
+    text_missing_doc = render_explanation(
+        res_missing_doc.findings[0].wording_key,
+        res_missing_doc.findings[0].compared_values,
+        res_missing_doc.findings[0].potentially_affected_amount,
+    )
+    assert "None" not in text_missing_doc
+    assert "grn" in text_missing_doc.lower()
+
+    # 2. Existing GRN document with missing line: quantity_exceeds_ordered & incompatible_units & missing_invoice_line.
+    po = _line("po", 1, unit="KG", qty="100", price="250.00")
+    inv = _line("invoice", 2, unit="KG", qty="120", price="250.00")
+    res_missing_line = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", []), "invoice": _doc("invoice", [inv])},
+        [_group(po, None, inv)],
+    )
+    q_finding = next(f for f in res_missing_line.findings if f.rule_id == "quantity_exceeds_ordered")
+    q_text = render_explanation(
+        q_finding.wording_key, q_finding.compared_values, q_finding.potentially_affected_amount
+    )
+    assert "None" not in q_text
+    assert "no corresponding grn line" in q_text.lower()
+
+    inv_box = _line("invoice", 2, unit="BOX", qty="120", price="250.00")
+    res_incompat_no_grn = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", []), "invoice": _doc("invoice", [inv_box])},
+        [_group(po, None, inv_box)],
+    )
+    iu_finding = next(f for f in res_incompat_no_grn.findings if f.rule_id == "incompatible_units")
+    iu_text = render_explanation(
+        iu_finding.wording_key, iu_finding.compared_values, iu_finding.potentially_affected_amount
+    )
+    assert "None" not in iu_text
+    assert "no corresponding grn line" in iu_text.lower()
+
+    res_missing_inv = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", []), "invoice": _doc("invoice", [])},
+        [_group(po, None, None, status="unmatched")],
+    )
+    mi_finding = next(f for f in res_missing_inv.findings if f.rule_id == "missing_invoice_line")
+    mi_text = render_explanation(
+        mi_finding.wording_key, mi_finding.compared_values, mi_finding.potentially_affected_amount
+    )
+    assert "None" not in mi_text
+    assert "no corresponding grn line" in mi_text.lower()
+
+    # 3. Existing GRN line with missing accepted_qty.
+    grn_no_qty = _line("grn", 3, unit="KG", qty=None, price="250.00")
+    res_no_qty = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", [grn_no_qty]), "invoice": _doc("invoice", [inv])},
+        [_group(po, grn_no_qty, inv)],
+    )
+    q_no_qty = next(f for f in res_no_qty.findings if f.rule_id == "quantity_exceeds_ordered")
+    q_no_qty_text = render_explanation(
+        q_no_qty.wording_key, q_no_qty.compared_values, q_no_qty.potentially_affected_amount
+    )
+    assert "None" not in q_no_qty_text
+    assert "does not contain an accepted quantity" in q_no_qty_text.lower()
+
+    # 4. Missing GRN unit (via missing_line_value and direct incompatible_units render).
+    grn_no_unit = _line("grn", 3, unit="", qty="100", price="250.00")
+    res_no_unit = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", [grn_no_unit]), "invoice": _doc("invoice", [inv])},
+        [_group(po, grn_no_unit, inv)],
+    )
+    mu_finding = next(f for f in res_no_unit.findings if f.rule_id == "missing_line_value")
+    mu_text = render_explanation(
+        mu_finding.wording_key, mu_finding.compared_values, mu_finding.potentially_affected_amount
+    )
+    assert "None" not in mu_text
+    assert "on the grn line" in mu_text.lower()
+
+    iu_missing_unit_text = render_explanation(
+        "incompatible_units",
+        {"invoice_unit": "BOX", "po_unit": "KG", "grn_unit": None},
+    )
+    assert "None" not in iu_missing_unit_text
+    assert "grn unit is missing" in iu_missing_unit_text.lower()
+
+    # 5. Normal complete GRN values keep exact recorded quantities and units.
+    docs_ok, groups_ok = _clean_case(po_qty="10", grn_qty="12", inv_qty="12")
+    res_ok = run_rules(docs_ok, groups_ok)
+    q_ok = next(f for f in res_ok.findings if f.rule_id == "quantity_exceeds_ordered")
+    assert "The GRN records 12 accepted units." in render_explanation(
+        q_ok.wording_key, q_ok.compared_values, q_ok.potentially_affected_amount
+    )
+    docs_u, groups_u = _clean_case(po_qty="12", grn_qty="10", inv_qty="12", unit_inv="BOX")
+    res_u = run_rules(docs_u, groups_u)
+    iu_ok = next(f for f in res_u.findings if f.rule_id == "incompatible_units")
+    iu_ok_text = render_explanation(
+        iu_ok.wording_key, iu_ok.compared_values, iu_ok.potentially_affected_amount
+    )
+    assert "PO unit (NOS) and GRN unit (NOS)" in iu_ok_text
+
+
+def test_ambiguous_match_runs_independent_line_arithmetic():
+    # 1. Ambiguous invoice-to-PO match (conflicting SKU) with wrong invoice arithmetic (10*100 vs 1500).
+    po = _line("po", 1, sku="AAA-1", qty="10", price="100.00")
+    grn = _line("grn", 2, sku="AAA-1", qty="10", price="100.00")
+    inv_bad = _line("invoice", 3, sku="BBB-2", qty="10", price="100.00", amount="1500.00")
+    docs = {
+        "po": _doc("po", [po]),
+        "grn": _doc("grn", [grn]),
+        "invoice": _doc("invoice", [inv_bad]),
+    }
+    res_po_inv = run_rules(
+        docs,
+        [MatchedGroup(po=po, grn=grn, invoice=inv_bad, po_grn_status="auto", po_invoice_status="needs_review", group_status="needs_review", identity_ambiguous=True)],
+    )
+    rules = _rule_ids(res_po_inv)
+    assert rules.count("ambiguous_item_match") == 1
+    assert rules.count("line_amount_arithmetic_error") == 1
+    assert "quantity_exceeds_received" not in rules
+    assert "quantity_exceeds_ordered" not in rules
+    assert "unit_price_mismatch" not in rules
+    arith = next(f for f in res_po_inv.findings if f.rule_id == "line_amount_arithmetic_error")
+    assert arith.compared_values["document_role"] == "invoice"
+    assert arith.compared_values["expected_line_amount"] == "1000.00"
+    assert arith.compared_values["line_amount"] == "1500.00"
+    assert arith.potentially_affected_amount == "500.00"
+    assert len(arith.evidence) == 1
+    assert arith.evidence[0]["role"] == "invoice"
+    assert arith.evidence[0]["document_id"] == DOC_IDS["invoice"]
+
+    # 2. Ambiguous PO-to-GRN match (identity_ambiguous=True) with wrong invoice arithmetic.
+    res_grn_amb = run_rules(
+        docs,
+        [MatchedGroup(po=po, grn=grn, invoice=inv_bad, po_grn_status="needs_review", po_invoice_status="auto", group_status="needs_review", identity_ambiguous=True)],
+    )
+    rules_grn = _rule_ids(res_grn_amb)
+    assert rules_grn.count("ambiguous_item_match") == 1
+    assert rules_grn.count("line_amount_arithmetic_error") == 1
+
+    # 3. Ambiguous match with correct arithmetic -> only ambiguous_item_match.
+    inv_ok = _line("invoice", 3, sku="BBB-2", qty="10", price="100.00")
+    res_ok = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", [grn]), "invoice": _doc("invoice", [inv_ok])},
+        [MatchedGroup(po=po, grn=grn, invoice=inv_ok, po_grn_status="auto", po_invoice_status="needs_review", group_status="needs_review", identity_ambiguous=True)],
+    )
+    assert res_ok.status == "Needs review"
+    assert _rule_ids(res_ok) == ["ambiguous_item_match"]
+
+    # 4. Missing document still returns Incomplete without crash.
+    docs_missing, groups_missing = _clean_case(grn_present=False)
+    res_missing = run_rules(docs_missing, groups_missing)
+    assert res_missing.status == "Incomplete"
+    assert _rule_ids(res_missing) == ["missing_document"]
+
+    # 5. Incompatible units combined with ambiguous match + wrong invoice line arithmetic.
+    inv_bad_box = _line("invoice", 3, sku="BBB-2", unit="BOX", qty="10", price="100.00", amount="1500.00")
+    res_combo = run_rules(
+        {"po": _doc("po", [po]), "grn": _doc("grn", [grn]), "invoice": _doc("invoice", [inv_bad_box])},
+        [MatchedGroup(po=po, grn=grn, invoice=inv_bad_box, po_grn_status="auto", po_invoice_status="needs_review", group_status="needs_review", identity_ambiguous=True)],
+    )
+    combo_rules = _rule_ids(res_combo)
+    assert "ambiguous_item_match" in combo_rules
+    assert "line_amount_arithmetic_error" in combo_rules
+    assert "incompatible_units" not in combo_rules
+    assert "quantity_exceeds_received" not in combo_rules
+    assert "unit_price_mismatch" not in combo_rules
+
+
+def test_missing_unit_multiple_roles_reported():
+    def _check_units(po_unit: str, grn_unit: str, inv_unit: str):
+        po = _line("po", 1, unit=po_unit)
+        grn = _line("grn", 2, unit=grn_unit)
+        inv = _line("invoice", 3, unit=inv_unit)
+        docs = {"po": _doc("po", [po]), "grn": _doc("grn", [grn]), "invoice": _doc("invoice", [inv])}
+        res = run_rules(docs, [_group(po, grn, inv)])
+        assert _rule_ids(res) == ["missing_line_value"]
+        f = res.findings[0]
+        return f, render_explanation(f.wording_key, f.compared_values, f.potentially_affected_amount)
+
+    # Single roles.
+    f_po, t_po = _check_units("", "NOS", "NOS")
+    assert f_po.compared_values["document_role"] == "po"
+    assert "on the po line" in t_po
+
+    f_grn, t_grn = _check_units("NOS", "", "NOS")
+    assert f_grn.compared_values["document_role"] == "grn"
+    assert "on the grn line" in t_grn
+
+    f_inv, t_inv = _check_units("NOS", "NOS", "")
+    assert f_inv.compared_values["document_role"] == "invoice"
+    assert "on the invoice line" in t_inv
+
+    # PO and GRN both missing unit.
+    f_po_grn, t_po_grn = _check_units("", "", "NOS")
+    assert f_po_grn.compared_values["document_role"] == "po, grn"
+    assert f_po_grn.compared_values["document_roles"] == ["po", "grn"]
+    assert "po and grn lines" in t_po_grn
+
+    # All three missing unit.
+    f_all, t_all = _check_units("", "", "")
+    assert f_all.compared_values["document_role"] == "po, grn, invoice"
+    assert f_all.compared_values["document_roles"] == ["po", "grn", "invoice"]
+    assert "po, grn and invoice lines" in t_all
+
+    # Multiple missing qty fields preserve missing_fields and report all affected roles.
+    po_nq = _line("po", 1, unit="NOS", qty=None)
+    grn_nq = _line("grn", 2, unit="NOS", qty=None)
+    inv_ok = _line("invoice", 3, unit="NOS", qty="10")
+    res_nq = run_rules(
+        {"po": _doc("po", [po_nq]), "grn": _doc("grn", [grn_nq]), "invoice": _doc("invoice", [inv_ok])},
+        [_group(po_nq, grn_nq, inv_ok)],
+    )
+    f_nq = next(f for f in res_nq.findings if f.rule_id == "missing_line_value")
+    assert f_nq.compared_values["document_role"] == "po, grn"
+    assert f_nq.compared_values["document_roles"] == ["po", "grn"]
+    assert f_nq.compared_values["missing_fields"] == [
+        "po ordered quantity",
+        "grn accepted quantity",
+    ]
+    assert "po and grn lines" in render_explanation(
+        f_nq.wording_key, f_nq.compared_values, f_nq.potentially_affected_amount
+    )
+
+
+def test_missing_invoice_line_runs_independent_po_and_grn_arithmetic():
+    # 1. Incorrect PO line arithmetic only -> missing_invoice_line + PO line_amount_arithmetic_error.
+    po_bad = _line("po", 1, sku="SKU-1", qty="10", price="100.00", amount="1200.00")
+    po_ok = _line("po", 1, sku="SKU-1", qty="10", price="100.00")
+    grn_bad = _line("grn", 2, sku="SKU-1", qty="10", price="100.00", amount="1300.00")
+    grn_ok = _line("grn", 2, sku="SKU-1", qty="10", price="100.00")
+
+    res_po = run_rules(
+        {"po": _doc("po", [po_bad]), "grn": _doc("grn", [grn_ok]), "invoice": _doc("invoice", [])},
+        [_group(po_bad, grn_ok, None, status="unmatched")],
+    )
+    rules_po = _rule_ids(res_po)
+    assert rules_po.count("missing_invoice_line") == 1
+    assert rules_po.count("line_amount_arithmetic_error") == 1
+    assert "quantity_exceeds_received" not in rules_po
+    assert "quantity_exceeds_ordered" not in rules_po
+    assert "unit_price_mismatch" not in rules_po
+    po_arith = next(f for f in res_po.findings if f.rule_id == "line_amount_arithmetic_error")
+    assert po_arith.compared_values["document_role"] == "po"
+    assert po_arith.compared_values["expected_line_amount"] == "1000.00"
+    assert po_arith.compared_values["line_amount"] == "1200.00"
+    assert po_arith.potentially_affected_amount == "200.00"
+    assert po_arith.line_refs["document_ids"] == {"po": DOC_IDS["po"]}
+    assert po_arith.line_refs["grn_line_id"] is None
+    assert po_arith.line_refs["invoice_line_id"] is None
+    assert len(po_arith.evidence) == 1
+    assert po_arith.evidence[0]["role"] == "po"
+    assert po_arith.evidence[0]["document_id"] == DOC_IDS["po"]
+
+    # 2. Incorrect GRN line arithmetic only -> missing_invoice_line + GRN line_amount_arithmetic_error.
+    res_grn = run_rules(
+        {"po": _doc("po", [po_ok]), "grn": _doc("grn", [grn_bad]), "invoice": _doc("invoice", [])},
+        [_group(po_ok, grn_bad, None, status="unmatched")],
+    )
+    rules_grn = _rule_ids(res_grn)
+    assert rules_grn.count("missing_invoice_line") == 1
+    assert rules_grn.count("line_amount_arithmetic_error") == 1
+    grn_arith = next(f for f in res_grn.findings if f.rule_id == "line_amount_arithmetic_error")
+    assert grn_arith.compared_values["document_role"] == "grn"
+    assert grn_arith.compared_values["expected_line_amount"] == "1000.00"
+    assert grn_arith.compared_values["line_amount"] == "1300.00"
+    assert grn_arith.potentially_affected_amount == "300.00"
+    assert grn_arith.line_refs["document_ids"] == {"grn": DOC_IDS["grn"]}
+    assert grn_arith.line_refs["po_line_id"] is None
+    assert grn_arith.line_refs["invoice_line_id"] is None
+    assert len(grn_arith.evidence) == 1
+    assert grn_arith.evidence[0]["role"] == "grn"
+    assert grn_arith.evidence[0]["document_id"] == DOC_IDS["grn"]
+
+    # 3. Both PO and GRN incorrect -> both emitted with isolated evidence, no duplicates.
+    res_both = run_rules(
+        {"po": _doc("po", [po_bad]), "grn": _doc("grn", [grn_bad]), "invoice": _doc("invoice", [])},
+        [_group(po_bad, grn_bad, None, status="unmatched")],
+    )
+    rules_both = _rule_ids(res_both)
+    assert rules_both.count("missing_invoice_line") == 1
+    assert rules_both.count("line_amount_arithmetic_error") == 2
+    assert "quantity_exceeds_received" not in rules_both
+    assert "quantity_exceeds_ordered" not in rules_both
+    assert "unit_price_mismatch" not in rules_both
+    arith_by_role = {
+        f.compared_values["document_role"]: f
+        for f in res_both.findings
+        if f.rule_id == "line_amount_arithmetic_error"
+    }
+    assert set(arith_by_role) == {"po", "grn"}
+    assert arith_by_role["po"].evidence[0]["document_id"] == DOC_IDS["po"]
+    assert arith_by_role["grn"].evidence[0]["document_id"] == DOC_IDS["grn"]
+
+    # 4. Both PO and GRN correct -> only missing_invoice_line (unchanged behavior).
+    res_ok = run_rules(
+        {"po": _doc("po", [po_ok]), "grn": _doc("grn", [grn_ok]), "invoice": _doc("invoice", [])},
+        [_group(po_ok, grn_ok, None, status="unmatched")],
+    )
+    assert res_ok.status == "Discrepancy"
+    assert _rule_ids(res_ok) == ["missing_invoice_line"]
+    assert res_ok.findings[0].severity == "high"
+    assert res_ok.findings[0].status_effect == "Discrepancy"
+    assert res_ok.findings[0].potentially_affected_amount is None
+
+    # 5. Missing GRN line (GRN doc present, no line) + bad PO -> PO arithmetic runs, no fabricated GRN finding.
+    res_no_grn_line = run_rules(
+        {"po": _doc("po", [po_bad]), "grn": _doc("grn", []), "invoice": _doc("invoice", [])},
+        [_group(po_bad, None, None, status="unmatched")],
+    )
+    rules_no_grn_line = _rule_ids(res_no_grn_line)
+    assert rules_no_grn_line.count("missing_invoice_line") == 1
+    assert rules_no_grn_line.count("missing_grn_line") == 1
+    assert rules_no_grn_line.count("line_amount_arithmetic_error") == 1
+    assert (
+        next(f for f in res_no_grn_line.findings if f.rule_id == "line_amount_arithmetic_error")
+        .compared_values["document_role"]
+        == "po"
+    )
+
+    # 6. Missing invoice line AND missing GRN document -> Incomplete with missing_document only.
+    res_missing_grn_doc = run_rules(
+        {
+            "po": _doc("po", [po_bad]),
+            "grn": _doc("grn", [], present=False),
+            "invoice": _doc("invoice", []),
+        },
+        [],
+    )
+    assert res_missing_grn_doc.status == "Incomplete"
+    assert _rule_ids(res_missing_grn_doc) == ["missing_document"]
+    assert res_missing_grn_doc.findings[0].compared_values["missing_document_type"] == "grn"
+
+
+def test_unmatched_grn_line_runs_independent_grn_arithmetic():
+    # 1. Standalone GRN line with incorrect arithmetic -> unmatched_grn_line + GRN line_amount_arithmetic_error.
+    grn_bad = _line("grn", 2, sku="SKU-G", qty="10", price="100.00", amount="1250.00")
+    res_bad = run_rules(
+        {"po": _doc("po", []), "grn": _doc("grn", [grn_bad]), "invoice": _doc("invoice", [])},
+        [_group(None, grn_bad, None, status="unmatched")],
+    )
+    rules_bad = _rule_ids(res_bad)
+    assert rules_bad.count("unmatched_grn_line") == 1
+    assert rules_bad.count("line_amount_arithmetic_error") == 1
+    assert "quantity_exceeds_received" not in rules_bad
+    assert "quantity_exceeds_ordered" not in rules_bad
+    assert "unit_price_mismatch" not in rules_bad
+    assert res_bad.status == "Discrepancy"
+
+    arith = next(f for f in res_bad.findings if f.rule_id == "line_amount_arithmetic_error")
+    assert arith.compared_values["document_role"] == "grn"
+    assert arith.compared_values["quantity"] == "10"
+    assert arith.compared_values["unit_price"] == "100.00"
+    assert arith.compared_values["expected_line_amount"] == "1000.00"
+    assert arith.compared_values["line_amount"] == "1250.00"
+    assert arith.compared_values["difference"] == "250.00"
+    assert arith.potentially_affected_amount == "250.00"
+    assert arith.line_refs["document_ids"] == {"grn": DOC_IDS["grn"]}
+    assert arith.line_refs["po_line_id"] is None
+    assert arith.line_refs["grn_line_id"] == grn_bad.line_id
+    assert arith.line_refs["invoice_line_id"] is None
+    assert len(arith.evidence) == 1
+    assert arith.evidence[0]["role"] == "grn"
+    assert arith.evidence[0]["document_id"] == DOC_IDS["grn"]
+
+    # Existing standalone GRN finding behavior unchanged.
+    unmatched = next(f for f in res_bad.findings if f.rule_id == "unmatched_grn_line")
+    assert unmatched.severity == "medium"
+    assert unmatched.status_effect == "Needs review"
+    assert unmatched.potentially_affected_amount is None
+
+    # 2. Standalone GRN line with correct arithmetic -> only unmatched_grn_line.
+    grn_ok = _line("grn", 2, sku="SKU-G", qty="10", price="100.00")
+    res_ok = run_rules(
+        {"po": _doc("po", []), "grn": _doc("grn", [grn_ok]), "invoice": _doc("invoice", [])},
+        [_group(None, grn_ok, None, status="unmatched")],
+    )
+    assert res_ok.status == "Needs review"
+    assert _rule_ids(res_ok) == ["unmatched_grn_line"]
+
+    # 3. Missing optional financial values -> no fabricated arithmetic finding or error.
+    grn_no_price = _line("grn", 2, sku="SKU-G", qty="10", price=None)
+    grn_no_qty = _line("grn", 3, sku="SKU-G2", qty=None, price="100.00")
+    res_missing_vals = run_rules(
+        {
+            "po": _doc("po", []),
+            "grn": _doc("grn", [grn_no_price, grn_no_qty]),
+            "invoice": _doc("invoice", []),
+        },
+        [
+            _group(None, grn_no_price, None, status="unmatched"),
+            _group(None, grn_no_qty, None, status="unmatched"),
+        ],
+    )
+    assert res_missing_vals.status == "Needs review"
+    assert _rule_ids(res_missing_vals) == ["unmatched_grn_line", "unmatched_grn_line"]
+
+
+
+

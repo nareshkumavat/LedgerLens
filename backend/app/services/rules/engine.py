@@ -236,6 +236,13 @@ def _missing_line_value(
     )
 
 
+def _missing_role_fields(roles: list[str]) -> tuple[str, dict]:
+    """Return document_role string and optional document_roles list for multi-role gaps."""
+    if len(roles) > 1:
+        return ", ".join(roles), {"document_roles": list(roles)}
+    return roles[0], {}
+
+
 def _missing_document_findings(docs: dict[str, DocData]) -> ReconcileResult:
     present_roles = [
         role for role in ROLES if docs.get(role) is not None and docs[role].present
@@ -457,7 +464,12 @@ def run_rules(
         po, grn, invoice = group.po, group.grn, group.invoice
         document_ids = _document_ids(docs["po"], docs["grn"], docs["invoice"])
 
-        if group.group_status == "needs_review" and po is not None and invoice is not None:
+        is_ambiguous = (
+            group.identity_ambiguous
+            if group.identity_ambiguous is not None
+            else group.group_status == "needs_review"
+        )
+        if is_ambiguous and po is not None and invoice is not None:
             conflicting = (
                 _unit(po.sku) is not None
                 and _unit(invoice.sku) is not None
@@ -493,6 +505,37 @@ def run_rules(
                     evidence=_evidence_dicts(("po", po), ("grn", grn), ("invoice", invoice)),
                 )
             )
+            # Independent within-document arithmetic does not require a confirmed match.
+            findings.extend(
+                _arithmetic_findings(
+                    "po", po, po.quantity, po, None, None, _document_ids(docs["po"]), monetary=monetary
+                )
+            )
+            if grn is not None:
+                findings.extend(
+                    _arithmetic_findings(
+                        "grn",
+                        grn,
+                        grn.accepted_qty,
+                        None,
+                        grn,
+                        None,
+                        _document_ids(docs["grn"]),
+                        monetary=monetary,
+                    )
+                )
+            findings.extend(
+                _arithmetic_findings(
+                    "invoice",
+                    invoice,
+                    invoice.quantity,
+                    None,
+                    None,
+                    invoice,
+                    _document_ids(docs["invoice"]),
+                    monetary=monetary,
+                )
+            )
             continue
 
         if invoice is None and po is None and grn is not None:
@@ -514,6 +557,19 @@ def run_rules(
                     },
                     potentially_affected_amount=None,
                     evidence=_evidence_dicts(("grn", grn)),
+                )
+            )
+            # Independent within-document arithmetic does not require a PO or invoice line.
+            findings.extend(
+                _arithmetic_findings(
+                    "grn",
+                    grn,
+                    grn.accepted_qty,
+                    None,
+                    grn,
+                    None,
+                    _document_ids(docs["grn"]),
+                    monetary=monetary,
                 )
             )
             continue
@@ -595,6 +651,7 @@ def run_rules(
                     "accepted_qty": None,
                     "invoiced_qty": "0",
                     "unbilled_accepted_qty": None,
+                    "grn_line_present": False,
                 }
                 evidence = _evidence_dicts(("po", po))
             findings.append(
@@ -630,6 +687,25 @@ def run_rules(
                         },
                         potentially_affected_amount=None,
                         evidence=_evidence_dicts(("po", po)),
+                    )
+                )
+            # Independent within-document arithmetic does not require an invoice line.
+            findings.extend(
+                _arithmetic_findings(
+                    "po", po, po.quantity, po, None, None, _document_ids(docs["po"]), monetary=monetary
+                )
+            )
+            if grn is not None:
+                findings.extend(
+                    _arithmetic_findings(
+                        "grn",
+                        grn,
+                        grn.accepted_qty,
+                        None,
+                        grn,
+                        None,
+                        _document_ids(docs["grn"]),
+                        monetary=monetary,
                     )
                 )
             continue
@@ -671,9 +747,23 @@ def run_rules(
         units_ok = True
         if missing_unit:
             units_ok = False
+            missing_unit_roles: list[str] = []
+            if po_unit is None:
+                missing_unit_roles.append("po")
+            if grn is not None and grn_unit is None:
+                missing_unit_roles.append("grn")
+            if invoice_unit is None:
+                missing_unit_roles.append("invoice")
+            role_text, role_extra = _missing_role_fields(missing_unit_roles)
+            extra_compared = {
+                "po_unit": po_unit,
+                "grn_unit": grn_unit,
+                "invoice_unit": invoice_unit,
+            }
+            extra_compared.update(role_extra)
             group_findings.append(
                 _missing_line_value(
-                    "invoice" if invoice_unit is None else "po",
+                    role_text,
                     "unit",
                     po,
                     grn,
@@ -681,15 +771,21 @@ def run_rules(
                     product_key=product_key,
                     document_ids=document_ids,
                     evidence=evidence,
-                    extra_compared={
-                        "po_unit": po_unit,
-                        "grn_unit": grn_unit,
-                        "invoice_unit": invoice_unit,
-                    },
+                    extra_compared=extra_compared,
                 )
             )
         elif len({po_unit, invoice_unit} | ({grn_unit} if grn is not None else set())) > 1:
             units_ok = False
+            iu_compared = {
+                "po_unit": po_unit,
+                "grn_unit": grn_unit,
+                "invoice_unit": invoice_unit,
+                "ordered_qty": qty(po.quantity),
+                "accepted_qty": qty(grn.accepted_qty) if grn is not None else None,
+                "invoiced_qty": qty(invoice.quantity),
+            }
+            if grn is None:
+                iu_compared["grn_line_present"] = False
             group_findings.append(
                 RuleFinding(
                     category="unit_mismatch",
@@ -700,14 +796,7 @@ def run_rules(
                     line_refs=_line_refs(
                         po, grn, invoice, product_key=product_key, document_ids=document_ids
                     ),
-                    compared_values={
-                        "po_unit": po_unit,
-                        "grn_unit": grn_unit,
-                        "invoice_unit": invoice_unit,
-                        "ordered_qty": qty(po.quantity),
-                        "accepted_qty": qty(grn.accepted_qty) if grn is not None else None,
-                        "invoiced_qty": qty(invoice.quantity),
-                    },
+                    compared_values=iu_compared,
                     potentially_affected_amount=None,
                     evidence=evidence,
                 )
@@ -715,20 +804,33 @@ def run_rules(
 
         if units_ok:
             missing_detail: list[str] = []
+            missing_detail_roles: list[str] = []
             if po.quantity is None:
                 missing_detail.append("po ordered quantity")
             if po.unit_price is None:
                 missing_detail.append("po unit price")
+            if po.quantity is None or po.unit_price is None:
+                missing_detail_roles.append("po")
+            if grn is not None and grn.accepted_qty is None:
+                missing_detail.append("grn accepted quantity")
+                missing_detail_roles.append("grn")
             if invoice.quantity is None:
                 missing_detail.append("invoice quantity")
             if invoice.unit_price is None:
                 missing_detail.append("invoice unit price")
-            if grn is not None and grn.accepted_qty is None:
-                missing_detail.append("grn accepted quantity")
+            if invoice.quantity is None or invoice.unit_price is None:
+                missing_detail_roles.append("invoice")
             if missing_detail:
+                role_text, role_extra = _missing_role_fields(missing_detail_roles)
+                extra_compared = {
+                    "missing_fields": missing_detail,
+                    "po_row": po.row_index,
+                    "invoice_row": invoice.row_index,
+                }
+                extra_compared.update(role_extra)
                 group_findings.append(
                     _missing_line_value(
-                        "invoice" if invoice.quantity is None or invoice.unit_price is None else "po",
+                        role_text,
                         ", ".join(missing_detail),
                         po,
                         grn,
@@ -736,15 +838,11 @@ def run_rules(
                         product_key=product_key,
                         document_ids=document_ids,
                         evidence=evidence,
-                        extra_compared={
-                            "missing_fields": missing_detail,
-                            "po_row": po.row_index,
-                            "invoice_row": invoice.row_index,
-                        },
+                        extra_compared=extra_compared,
                     )
                 )
 
-            # Quantity reconciliation (needs GRN accepted quantity).
+            # Quantity reconciliation against GRN accepted quantity (when present).
             if (
                 grn is not None
                 and po.quantity is not None
@@ -773,8 +871,21 @@ def run_rules(
                             evidence=evidence,
                         )
                     )
+
+            # Quantity reconciliation against PO ordered quantity (independent of GRN).
+            if po.quantity is not None and invoice.quantity is not None:
                 over_ordered = invoice.quantity - po.quantity
                 if over_ordered > quantity_tolerance:
+                    qo_compared = {
+                        "ordered_qty": qty(po.quantity),
+                        "accepted_qty": (
+                            qty(grn.accepted_qty) if grn is not None else None
+                        ),
+                        "invoiced_qty": qty(invoice.quantity),
+                        "difference": qty(over_ordered),
+                    }
+                    if grn is None:
+                        qo_compared["grn_line_present"] = False
                     group_findings.append(
                         RuleFinding(
                             category="quantity_mismatch",
@@ -785,12 +896,7 @@ def run_rules(
                             line_refs=_line_refs(
                                 po, grn, invoice, product_key=product_key, document_ids=document_ids
                             ),
-                            compared_values={
-                                "ordered_qty": qty(po.quantity),
-                                "accepted_qty": qty(grn.accepted_qty),
-                                "invoiced_qty": qty(invoice.quantity),
-                                "difference": qty(over_ordered),
-                            },
+                            compared_values=qo_compared,
                             potentially_affected_amount=None,
                             evidence=evidence,
                         )

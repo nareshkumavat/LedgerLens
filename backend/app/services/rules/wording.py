@@ -31,6 +31,58 @@ def _text(key: str, values: dict, amount: str | None) -> str:
             data["present_document_text"] = ", ".join(str(item) for item in present)
         else:
             data["present_document_text"] = str(present)
+    grn_line_present = data.get("grn_line_present")
+    if data.get("accepted_qty") is not None:
+        data["grn_accepted_sentence"] = f"The GRN records {data['accepted_qty']} accepted units."
+        data["missing_inv_grn_sentence"] = (
+            f"The PO ordered {data.get('ordered_qty')} units and the GRN recorded "
+            f"{data['accepted_qty']} accepted units."
+        )
+    elif grn_line_present is False:
+        data["grn_accepted_sentence"] = "No corresponding GRN line was found for this item."
+        data["missing_inv_grn_sentence"] = (
+            f"The PO ordered {data.get('ordered_qty')} units. "
+            "No corresponding GRN line was found for this item."
+        )
+    else:
+        data["grn_accepted_sentence"] = "The GRN does not contain an accepted quantity for this item."
+        data["missing_inv_grn_sentence"] = (
+            f"The PO ordered {data.get('ordered_qty')} units. "
+            "The GRN does not contain an accepted quantity for this item."
+        )
+
+    po_unit = data.get("po_unit")
+    grn_unit = data.get("grn_unit")
+    inv_unit = data.get("invoice_unit")
+    inv_unit_text = str(inv_unit) if inv_unit is not None else "missing"
+    po_unit_text = str(po_unit) if po_unit is not None else "missing"
+    if grn_unit is not None:
+        data["incompatible_units_sentence"] = (
+            f"The invoice unit ({inv_unit_text}) is not compatible with the PO unit "
+            f"({po_unit_text}) and GRN unit ({grn_unit})."
+        )
+    elif grn_line_present is False:
+        data["incompatible_units_sentence"] = (
+            f"The invoice unit ({inv_unit_text}) is not compatible with the PO unit "
+            f"({po_unit_text}). No corresponding GRN line was found for this item."
+        )
+    else:
+        data["incompatible_units_sentence"] = (
+            f"The invoice unit ({inv_unit_text}) is not compatible with the PO unit "
+            f"({po_unit_text}). The GRN unit is missing."
+        )
+
+    roles = data.get("document_roles")
+    if isinstance(roles, (list, tuple)) and len(roles) > 1:
+        role_list = [str(r) for r in roles]
+        if len(role_list) == 2:
+            roles_text = f"{role_list[0]} and {role_list[1]}"
+        else:
+            roles_text = ", ".join(role_list[:-1]) + f" and {role_list[-1]}"
+        data["missing_role_phrase"] = f"the {roles_text} lines"
+    else:
+        data["missing_role_phrase"] = f"the {data.get('document_role')} line"
+
     templates = {
         "quantity_exceeds_received": (
             "The invoice quantity ({invoiced_qty}) is higher than the accepted quantity "
@@ -40,8 +92,8 @@ def _text(key: str, values: dict, amount: str | None) -> str:
         ),
         "quantity_exceeds_ordered": (
             "The invoice quantity ({invoiced_qty}) is higher than the PO ordered quantity "
-            "({ordered_qty}) by {difference} units. The GRN records {accepted_qty} accepted "
-            "units. Verify the extra quantity with the supplier. Potentially affected "
+            "({ordered_qty}) by {difference} units. {grn_accepted_sentence} "
+            "Verify the extra quantity with the supplier. Potentially affected "
             "amount: {amount_text}."
         ),
         "unit_price_mismatch": (
@@ -51,9 +103,8 @@ def _text(key: str, values: dict, amount: str | None) -> str:
             "Potentially affected amount: {amount_text}."
         ),
         "missing_invoice_line": (
-            "The invoice has no line for this item. The PO ordered {ordered_qty} units "
-            "and the GRN recorded {accepted_qty} accepted units. Verify whether the item "
-            "is billed separately. No potentially affected amount is calculated."
+            "The invoice has no line for this item. {missing_inv_grn_sentence} "
+            "Verify whether the item is billed separately. No potentially affected amount is calculated."
         ),
         "extra_invoice_line": (
             "The invoice includes a line for {invoiced_qty} units at INR {unit_price} per "
@@ -81,8 +132,7 @@ def _text(key: str, values: dict, amount: str | None) -> str:
             "Difference: INR {difference}."
         ),
         "incompatible_units": (
-            "The invoice unit ({invoice_unit}) is not compatible with the PO unit "
-            "({po_unit}) and GRN unit ({grn_unit}). Quantity and price comparisons for "
+            "{incompatible_units_sentence} Quantity and price comparisons for "
             "this line need human review. No amount is calculated."
         ),
         "potential_duplicate_invoice": (
@@ -119,7 +169,7 @@ def _text(key: str, values: dict, amount: str | None) -> str:
             "the document before relying on reconciliation results."
         ),
         "missing_line_value": (
-            "A line value needed for comparison is missing on the {document_role} line "
+            "A line value needed for comparison is missing on {missing_role_phrase} "
             "({detail}). Checks for this line require human review."
         ),
         "currency_mismatch": (

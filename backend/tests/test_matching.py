@@ -180,3 +180,70 @@ def test_missing_and_extra_lines_remain_visible():
     )
     assert len(extra.pairs) == 1
     assert extra.unmatched_right == [11]
+
+
+def test_identity_ambiguous_flag_separates_unit_mismatch_from_ambiguity():
+    # Exact SKU with incompatible units: clear identity, flagged for unit check.
+    sku_pair = match_line_sets(
+        [_line(1, 0, "CW-25SQ", "Copper Wire 2.5 sq mm", "MTR")],
+        [_line(2, 0, "CW-25SQ", "Copper Wire 2.5 sq mm", "BOX")],
+    ).pairs[0]
+    assert sku_pair.method == "sku"
+    assert sku_pair.status == "auto"
+    assert sku_pair.unit_compatible is False
+    assert sku_pair.identity_ambiguous is False
+
+    # Unique exact description with incompatible units: identity clear, unit mismatch only.
+    desc_pair = match_line_sets(
+        [_line(1, 0, None, "Copper Wire 2.5 sq mm", "MTR")],
+        [_line(2, 0, None, "Copper Wire 2.5 sq mm", "BOX")],
+    ).pairs[0]
+    assert desc_pair.method == "desc_exact"
+    assert desc_pair.status == "needs_review"
+    assert desc_pair.unit_compatible is False
+    assert desc_pair.identity_ambiguous is False
+
+    # Clear fuzzy match with incompatible units: identity clear, unit mismatch only.
+    fuzzy_pair = match_line_sets(
+        [_line(1, 0, None, "Stainless Steel Rod 12 mm", "KG")],
+        [_line(2, 0, None, "SS Rod 12mm", "BOX")],
+    ).pairs[0]
+    assert fuzzy_pair.method == "fuzzy"
+    assert fuzzy_pair.status == "needs_review"
+    assert fuzzy_pair.unit_compatible is False
+    assert fuzzy_pair.identity_ambiguous is False
+
+    # Duplicate descriptions with incompatible units: genuinely ambiguous.
+    dup_pair = match_line_sets(
+        [
+            _line(1, 0, None, "SS Washer M10", "NOS"),
+            _line(2, 1, None, "SS Washer M10", "NOS"),
+        ],
+        [_line(10, 0, None, "SS Washer M10", "BOX")],
+    ).pairs[0]
+    assert dup_pair.method == "desc_exact"
+    assert dup_pair.status == "needs_review"
+    assert dup_pair.unit_compatible is False
+    assert dup_pair.identity_ambiguous is True
+
+    # Close fuzzy candidates with incompatible units: genuinely ambiguous.
+    close_pair = match_line_sets(
+        [
+            _line(1, 0, None, "Ball Bearing 6205 ZZ", "NOS"),
+            _line(2, 1, None, "Ball Bearing 6205 ZZ C3", "NOS"),
+        ],
+        [_line(10, 0, None, "Ball Bearing 6205", "BOX")],
+    ).pairs[0]
+    assert close_pair.method == "fuzzy"
+    assert close_pair.status == "needs_review"
+    assert close_pair.identity_ambiguous is True
+
+    # Conflicting SKUs with identical description: always identity-ambiguous.
+    conflict_pair = match_line_sets(
+        [_line(1, 0, "AAA-001", "Copper Wire 2.5 sq mm", "MTR")],
+        [_line(2, 0, "BBB-002", "Copper Wire 2.5 sq mm", "MTR")],
+    ).pairs[0]
+    assert conflict_pair.method is None
+    assert conflict_pair.status == "needs_review"
+    assert conflict_pair.identity_ambiguous is True
+

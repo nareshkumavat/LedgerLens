@@ -75,6 +75,7 @@ class LinePair:
     score: str | None
     status: str  # "auto" or "needs_review"
     unit_compatible: bool = True
+    identity_ambiguous: bool = False
 
 
 @dataclass
@@ -131,6 +132,8 @@ def match_line_sets(
         method: str | None,
         score: str | None,
         status: str,
+        *,
+        identity_ambiguous: bool = False,
     ) -> None:
         used_left.add(left_line.line_id)
         used_right.add(right_line.line_id)
@@ -142,6 +145,7 @@ def match_line_sets(
                 score=score,
                 status=status,
                 unit_compatible=not _units_conflict(left_line, right_line),
+                identity_ambiguous=identity_ambiguous,
             )
         )
 
@@ -168,6 +172,7 @@ def match_line_sets(
                 "sku",
                 EXACT_SCORE,
                 "needs_review" if ambiguous else "auto",
+                identity_ambiguous=ambiguous,
             )
 
     # --- Priority 2: normalised exact description -----------------------------
@@ -195,7 +200,14 @@ def match_line_sets(
                 ambiguous = len(left_group) > 1 or len(right_group) > 1
                 units_conflict = _units_conflict(left_line, right_line)
                 status = "auto" if (not ambiguous and not units_conflict) else "needs_review"
-                add_pair(left_line, right_line, "desc_exact", EXACT_SCORE, status)
+                add_pair(
+                    left_line,
+                    right_line,
+                    "desc_exact",
+                    EXACT_SCORE,
+                    status,
+                    identity_ambiguous=ambiguous,
+                )
                 break
 
     # --- Priority 3: RapidFuzz description similarity -------------------------
@@ -236,7 +248,14 @@ def match_line_sets(
             status = "needs_review"
         else:
             status = "needs_review" if ambiguous else "auto"
-        add_pair(left_line, right_line, "fuzzy", _score_text(score), status)
+        add_pair(
+            left_line,
+            right_line,
+            "fuzzy",
+            _score_text(score),
+            status,
+            identity_ambiguous=ambiguous,
+        )
 
     # --- Conflicting SKUs with similar descriptions: review candidate only ----
     for right_line in right:
@@ -259,7 +278,14 @@ def match_line_sets(
                 best = (score, left_line)
         if best is not None:
             # method None: no automatic matching method was accepted.
-            add_pair(best[1], right_line, None, _score_text(best[0]), "needs_review")
+            add_pair(
+                best[1],
+                right_line,
+                None,
+                _score_text(best[0]),
+                "needs_review",
+                identity_ambiguous=True,
+            )
 
     result = PairMatchResult(pairs=pairs)
     result.unmatched_left = [line.line_id for line in left if line.line_id not in used_left]
