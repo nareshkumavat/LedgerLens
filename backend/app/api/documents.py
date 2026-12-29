@@ -26,6 +26,7 @@ from app.schemas.extraction import (
 from app.schemas.job import JobOut
 from app.services.audit import record_audit
 from app.services.classify import classify_text
+from app.services.duplicates import sync_document_lookup_fields
 from app.services.evidence import (
     image_page_info,
     page_cache_path,
@@ -537,6 +538,7 @@ def resolve_conflict(
             actor=settings.actor,
         )
 
+    sync_document_lookup_fields(doc)
     db.commit()
     db.refresh(doc)
     return _extraction_out(db, doc)
@@ -655,6 +657,7 @@ def correct_extraction(
             item.corrected_by = None
             item.corrected_at = None
 
+    sync_document_lookup_fields(doc)
     db.commit()
     db.refresh(doc)
     return _extraction_out(db, doc)

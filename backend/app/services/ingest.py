@@ -23,8 +23,8 @@ from app.services.extract.tables import (
     detect_layout,
     extract_table_rows,
 )
+from app.services.duplicates import sync_document_lookup_fields
 from app.services.storage import Storage
-from app.utils.money import normalize_document_number
 
 RAW_LINE_KEYS = (
     "sku",
@@ -658,17 +658,7 @@ def process_document(
             payload[f"{key}_norm"] = row.norm.get(key)
         doc.line_items.append(LineItem(**payload))
 
-    field_by_name = {item.field_name: item for item in structured.fields}
-    number = field_by_name.get("document_number")
-    if number is not None:
-        doc.document_number = number.raw_value
-        lookup_value = number.normalised_value or number.raw_value
-        doc.document_number_norm = normalize_document_number(lookup_value) if lookup_value else None
-    else:
-        doc.document_number = None
-        doc.document_number_norm = None
-    gstin = field_by_name.get("supplier_gstin")
-    doc.supplier_identifier = (gstin.normalised_value or gstin.raw_value).upper() if gstin else None
+    sync_document_lookup_fields(doc, allow_column_fallback=False)
 
     doc.extraction_status = "extracted"
     doc.needs_ocr = False
