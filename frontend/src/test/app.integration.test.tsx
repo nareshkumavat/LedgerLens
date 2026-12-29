@@ -567,7 +567,8 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     dialog = await screen.findByRole('dialog')
     await user.type(within(dialog).getByLabelText('Reason (optional)'), 'Wrong upload')
     await user.click(within(dialog).getByRole('button', { name: 'Remove document' }))
-    await screen.findByText('Document removed')
+    await screen.findByText('Document removed', {}, { timeout: 10000 })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     await waitFor(() => expect(screen.queryByText('txn_0007_invoice.pdf')).not.toBeInTheDocument())
 
     await clickNav(user, 'Transactions')

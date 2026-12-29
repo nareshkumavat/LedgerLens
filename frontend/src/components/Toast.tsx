@@ -20,9 +20,25 @@ const ToastContext = React.createContext<ToastContextValue | null>(null)
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = React.useState<ToastItem[]>([])
   const counter = React.useRef(0)
+  const timers = React.useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
 
   const dismiss = React.useCallback((id: number) => {
+    const timer = timers.current.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timers.current.delete(id)
+    }
     setToasts((current) => current.filter((toast) => toast.id !== id))
+  }, [])
+
+  React.useEffect(() => {
+    const activeTimers = timers.current
+    return () => {
+      for (const timer of activeTimers.values()) {
+        clearTimeout(timer)
+      }
+      activeTimers.clear()
+    }
   }, [])
 
   const notify = React.useCallback(
@@ -30,7 +46,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       counter.current += 1
       const id = counter.current
       setToasts((current) => [...current, { id, kind, title, message }])
-      setTimeout(() => dismiss(id), 6000)
+      const timer = setTimeout(() => dismiss(id), 6000)
+      timers.current.set(id, timer)
     },
     [dismiss],
   )
