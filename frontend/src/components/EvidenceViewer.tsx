@@ -34,8 +34,12 @@ export function EvidenceViewer({
   bbox?: number[] | null
   highlightLabel?: string
 }) {
-  const [page, setPage] = React.useState(Math.max(1, initialPage))
-  const [originPage, setOriginPage] = React.useState(Math.max(1, initialPage))
+  const clampedInitial = Math.max(1, initialPage)
+  const [view, setView] = React.useState({
+    documentId,
+    page: clampedInitial,
+    originPage: clampedInitial,
+  })
   const [zoom, setZoom] = React.useState(100)
   const [state, setState] = React.useState<ViewerState>({
     meta: null,
@@ -44,11 +48,23 @@ export function EvidenceViewer({
     error: null,
   })
 
+  const page = view.documentId === documentId ? view.page : clampedInitial
+  const originPage = view.documentId === documentId ? view.originPage : clampedInitial
+
   React.useEffect(() => {
-    const next = Math.max(1, initialPage)
-    setPage(next)
-    setOriginPage(next)
-  }, [initialPage, documentId])
+    setView({ documentId, page: clampedInitial, originPage: clampedInitial })
+  }, [clampedInitial, documentId])
+
+  const setPage = React.useCallback(
+    (updater: (current: number) => number) => {
+      setView((current) => {
+        const base = current.documentId === documentId ? current.page : clampedInitial
+        const origin = current.documentId === documentId ? current.originPage : clampedInitial
+        return { documentId, page: updater(base), originPage: origin }
+      })
+    },
+    [clampedInitial, documentId],
+  )
 
   React.useEffect(() => {
     const controller = new AbortController()
@@ -71,10 +87,10 @@ export function EvidenceViewer({
         }
         const meta = parsePageMeta(response.headers)
         const blob = await response.blob()
+        if (controller.signal.aborted) return
         if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           objectUrl = URL.createObjectURL(blob)
         }
-        if (controller.signal.aborted) return
         setState({ meta, imageUrl: objectUrl, loading: false, error: null })
       } catch (error) {
         if (controller.signal.aborted) return

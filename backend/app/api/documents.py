@@ -28,6 +28,7 @@ from app.services.audit import record_audit
 from app.services.classify import classify_text
 from app.services.duplicates import sync_document_lookup_fields
 from app.services.evidence import (
+    RENDER_SCALE,
     image_page_info,
     page_cache_path,
     render_pdf_page,
@@ -337,6 +338,7 @@ def get_document_page(
             "X-Image-Width-Px": str(info["image_width"]),
             "X-Image-Height-Px": str(info["image_height"]),
             "X-Page-Render-Scale": str(info.get("scale", 1.0)),
+            "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, no-store",
         },
     )
@@ -355,7 +357,7 @@ def _page_info_from_pdf(data: bytes, page_number: int) -> dict:
             "page_count": doc.page_count,
             "page_width": round(float(rect.width), 2),
             "page_height": round(float(rect.height), 2),
-            "scale": 2.0,
+            "scale": RENDER_SCALE,
         }
     finally:
         doc.close()

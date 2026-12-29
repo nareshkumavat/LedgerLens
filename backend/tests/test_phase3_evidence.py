@@ -32,6 +32,7 @@ def test_page_render_png_and_coordinate_headers_for_pdf(client, settings, app):
     assert response.headers["x-page-number"] == "1"
     assert response.headers["x-page-count"] == "1"
     assert response.headers["x-page-render-scale"] == "2.0"
+    assert response.headers["x-content-type-options"] == "nosniff"
     # A4 page in PDF points, rendered at 2x. This is the transform the UI uses.
     assert 590 < page_width < 600
     assert 835 < page_height < 850
@@ -45,6 +46,10 @@ def test_page_render_png_and_coordinate_headers_for_pdf(client, settings, app):
         doc = session.get(Document, doc_id)
         cache = settings.pages_dir / doc.storage_key[: -len(".pdf")] / "page_0001.png"
         assert cache.is_file()
+    cached = client.get(f"/api/documents/{doc_id}/pages/1")
+    assert cached.status_code == 200
+    assert cached.headers["x-content-type-options"] == "nosniff"
+    assert cached.headers["x-page-render-scale"] == "2.0"
     # No local path, storage key or server folder appears in headers or body.
     headers_text = str(response.headers)
     assert str(settings.data_dir) not in headers_text
