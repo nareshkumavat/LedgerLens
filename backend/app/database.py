@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import case, create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -51,6 +51,12 @@ _ADDED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     ],
 }
 
+ACTIVE_JOB_INDEX_NAME = "uq_jobs_active_target_type"
+DUPLICATE_ACTIVE_JOB_ERROR = (
+    "Marked failed during startup because another active job already existed "
+    "for the same target and job type."
+)
+
 
 def _ensure_added_columns(engine: Engine) -> None:
     inspector = inspect(engine)
@@ -64,10 +70,74 @@ def _ensure_added_columns(engine: Engine) -> None:
                     connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
 
 
+def _deduplicate_active_jobs(engine: Engine) -> int:
+    """Resolve historical duplicate active jobs without deleting any row.
+
+    For each (target_type, target_id, job_type) with multiple rows in
+    ('queued', 'running'), keep one canonical row (preferring 'running' over
+    'queued', then lowest id) and mark redundant active rows as 'failed'.
+    """
+    from app.models.job import Job
+
+    now = utcnow()
+    with Session(engine) as session:
+        dup_keys = session.execute(
+            select(Job.target_type, Job.target_id, Job.job_type)
+            .where(Job.state.in_(("queued", "running")))
+            .group_by(Job.target_type, Job.target_id, Job.job_type)
+            .having(func.count() > 1)
+        ).all()
+        if not dup_keys:
+            return 0
+        updated = 0
+        for target_type, target_id, job_type in dup_keys:
+            rows = session.scalars(
+                select(Job)
+                .where(
+                    Job.target_type == target_type,
+                    Job.target_id == target_id,
+                    Job.job_type == job_type,
+                    Job.state.in_(("queued", "running")),
+                )
+                .order_by(case((Job.state == "running", 0), else_=1), Job.id.asc())
+            ).all()
+            for redundant in rows[1:]:
+                redundant.state = "failed"
+                redundant.last_error = DUPLICATE_ACTIVE_JOB_ERROR
+                redundant.finished_at = now
+                updated += 1
+        session.commit()
+        return updated
+
+
+def ensure_active_job_unique_index(engine: Engine) -> int:
+    """Idempotently ensure the SQLite partial unique index for active jobs.
+
+    Handles existing duplicate active rows deterministically before creating
+    the index, and fails clearly if the constraint cannot be created.
+    """
+    if not inspect(engine).has_table("jobs"):
+        return 0
+    deduplicated = _deduplicate_active_jobs(engine)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_JOB_INDEX_NAME} "
+                    "ON jobs (target_type, target_id, job_type) "
+                    "WHERE state IN ('queued', 'running')"
+                )
+            )
+    return deduplicated
+
+
 def init_db(engine: Engine) -> None:
-    """Create all tables. Safe to call on every start."""
+    """Create all tables and required indexes. Safe to call on every start."""
     # Importing the models package registers every table on Base.metadata.
     from app import models as _models  # noqa: F401
 
+    if inspect(engine).has_table("jobs"):
+        _deduplicate_active_jobs(engine)
     Base.metadata.create_all(bind=engine)
     _ensure_added_columns(engine)
+    ensure_active_job_unique_index(engine)

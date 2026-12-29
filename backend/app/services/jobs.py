@@ -1,7 +1,8 @@
 """Background job management using the SQLite job table and BackgroundTasks."""
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -20,9 +21,8 @@ RESTART_INTERRUPTED_ERROR = (
 )
 
 
-def enqueue_document_processing(session: Session, document_id: int) -> tuple[Job, bool]:
-    """Create a processing job, or return the active job for the same document."""
-    existing = session.scalars(
+def _find_active_job(session: Session, document_id: int) -> Job | None:
+    return session.scalars(
         select(Job)
         .where(
             Job.target_type == "document",
@@ -32,19 +32,51 @@ def enqueue_document_processing(session: Session, document_id: int) -> tuple[Job
         )
         .order_by(Job.id)
     ).first()
-    if existing is not None:
-        return existing, False
-    job = Job(
-        job_type="process_document",
-        target_type="document",
-        target_id=document_id,
-        state="queued",
-        attempts=0,
+
+
+def enqueue_document_processing(session: Session, document_id: int) -> tuple[Job, bool]:
+    """Create a processing job, or return the active job for the same document.
+
+    Enforces at-most-one active job atomically via the SQLite partial unique
+    index on (target_type, target_id, job_type) WHERE state IN ('queued', 'running').
+    Unrelated integrity or database errors are rolled back and propagated.
+    """
+    insert_stmt = (
+        sqlite_insert(Job)
+        .values(
+            job_type="process_document",
+            target_type="document",
+            target_id=document_id,
+            state="queued",
+            attempts=0,
+            created_at=utcnow(),
+        )
+        .on_conflict_do_nothing(
+            index_elements=["target_type", "target_id", "job_type"],
+            index_where=text("state IN ('queued', 'running')"),
+        )
+        .returning(Job.id)
     )
-    session.add(job)
-    session.commit()
-    session.refresh(job)
-    return job, True
+    for _ in range(3):
+        try:
+            inserted_id = session.execute(insert_stmt).scalar_one_or_none()
+            if inserted_id is not None:
+                session.commit()
+                job = session.get(Job, inserted_id)
+                if job is not None:
+                    return job, True
+                continue
+            # Conflict with an existing active row: rollback any stale read snapshot
+            # so the SELECT sees the committed winner.
+            session.rollback()
+            existing = _find_active_job(session, document_id)
+            if existing is not None:
+                return existing, False
+            # The winning job transitioned out of active states between INSERT and SELECT.
+        except Exception:
+            session.rollback()
+            raise
+    raise RuntimeError("Could not enqueue or locate an active processing job.")
 
 
 def recover_stale_jobs(session_factory) -> dict[str, int]:

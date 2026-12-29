@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, Integer, String, Text
+from sqlalchemy import DateTime, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, utcnow
@@ -25,4 +25,12 @@ class Job(Base):
 
     __table_args__ = (
         Index("ix_jobs_target_state", "target_type", "target_id", "state"),
+        Index(
+            "uq_jobs_active_target_type",
+            "target_type",
+            "target_id",
+            "job_type",
+            unique=True,
+            sqlite_where=text("state IN ('queued', 'running')"),
+        ),
     )
