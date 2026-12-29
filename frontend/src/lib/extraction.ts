@@ -97,7 +97,8 @@ export function hasFlag(flags: string[] | null | undefined, flag: string): boole
 
 export function conflictingFieldKeys(item: LineItem): LineKey[] {
   if (!hasFlag(item.validation_flags, 'correction_conflict')) return []
-  return LINE_KEYS.filter((key) => correctedDiffersFromNorm(item, key))
+  if (!Array.isArray(item.conflicting_field_keys)) return []
+  return item.conflicting_field_keys.filter((key): key is LineKey => LINE_KEYS.includes(key))
 }
 
 export function conflictingFields(fields: ExtractedField[]): ExtractedField[] {

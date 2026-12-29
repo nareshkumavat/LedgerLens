@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from sqlalchemy import and_, delete, or_
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -199,6 +199,49 @@ def _line_correction_matches(key: str, corrected: str, new_value: str | None) ->
     if key in ("sku", "unit"):
         return " ".join(str(corrected).upper().split()) == " ".join(str(new_value).upper().split())
     return _norm_text(corrected) == _norm_text(new_value)
+
+
+def open_line_conflict_keys(session: Session, line_item_id: int) -> set[str]:
+    """Recover exact unresolved conflicting line-item field keys from AuditLog."""
+    rows = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity == "line_item",
+            AuditLog.entity_id == str(line_item_id),
+            AuditLog.action.in_(
+                (
+                    "extraction_line_correction_conflict",
+                    "extraction_correction_kept",
+                    "extraction_correction_replaced",
+                    "extraction_line_correction_conflict_resolved",
+                )
+            ),
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    open_keys: set[str] = set()
+    for row in rows:
+        after = row.after_value if isinstance(row.after_value, dict) else {}
+        before = row.before_value if isinstance(row.before_value, dict) else {}
+        if row.action == "extraction_line_correction_conflict":
+            for name in after.get("conflicting_corrected_fields") or ():
+                if isinstance(name, str) and name.endswith("_corrected"):
+                    key = name[: -len("_corrected")]
+                    if key in RAW_LINE_KEYS:
+                        open_keys.add(key)
+        elif row.action in ("extraction_correction_kept", "extraction_correction_replaced"):
+            key = after.get("field") or before.get("field")
+            if isinstance(key, str):
+                open_keys.discard(key)
+        elif row.action == "extraction_line_correction_conflict_resolved":
+            resolved = after.get("resolved_fields")
+            if isinstance(resolved, list):
+                for name in resolved:
+                    if isinstance(name, str) and name.endswith("_corrected"):
+                        open_keys.discard(name[: -len("_corrected")])
+            else:
+                open_keys.clear()
+    return open_keys
 
 
 def _pair_line_items(
@@ -420,7 +463,7 @@ def process_document(
         )
         conflict = (
             row.corrected_value is not None
-            and extraction_changed
+            and (extraction_changed or old_conflict)
             and not _field_correction_matches(name, row.corrected_value, item.normalised_value)
         )
         if conflict:
@@ -525,6 +568,7 @@ def process_document(
 
     for old_row, new_row in pairs:
         old_conflict = "correction_conflict" in (old_row.validation_flags or [])
+        open_keys = open_line_conflict_keys(session, old_row.id) if old_conflict else set()
         flags = list(new_row.validation_flags or [])
         conflict_fields: list[str] = []
         for key in RAW_LINE_KEYS:
@@ -533,11 +577,13 @@ def process_document(
                 continue
             new_value = new_row.norm.get(key)
             old_value = getattr(old_row, f"{key}_norm")
-            if not _same_line_value(key, old_value, new_value) and not _line_correction_matches(
-                key, corrected, new_value
-            ):
+            if (
+                not _same_line_value(key, old_value, new_value) or key in open_keys
+            ) and not _line_correction_matches(key, corrected, new_value):
                 conflict_fields.append(key)
         conflict = bool(conflict_fields)
+        new_conflict_fields = [key for key in conflict_fields if key not in open_keys]
+        resolved_auto_keys = [key for key in open_keys if key not in conflict_fields]
         if conflict:
             flags.append("correction_conflict")
             line_conflicts += 1
@@ -559,7 +605,7 @@ def process_document(
             setattr(old_row, f"{key}_norm", new_row.norm.get(key))
         old_row.validation_flags = flags or None
         old_row.needs_review = bool(flags)
-        if conflict and not old_conflict:
+        if new_conflict_fields:
             record_audit(
                 session,
                 "line_item",
@@ -571,12 +617,12 @@ def process_document(
                     "validation_flags": flags,
                     "needs_review": True,
                     "conflicting_corrected_fields": [
-                        f"{key}_corrected" for key in conflict_fields
+                        f"{key}_corrected" for key in new_conflict_fields
                     ],
                 },
                 actor=settings.actor,
             )
-        elif old_conflict and not conflict:
+        if resolved_auto_keys:
             record_audit(
                 session,
                 "line_item",
@@ -587,6 +633,9 @@ def process_document(
                     "row_index": old_row.row_index,
                     "validation_flags": flags,
                     "needs_review": bool(flags),
+                    "resolved_fields": [
+                        f"{key}_corrected" for key in resolved_auto_keys
+                    ],
                 },
                 actor=settings.actor,
             )

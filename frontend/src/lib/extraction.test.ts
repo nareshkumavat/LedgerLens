@@ -4,6 +4,7 @@ import {
   bboxToImagePixels,
 } from './evidence'
 import {
+  conflictingFieldKeys,
   correctedDiffersFromNorm,
   fieldEffective,
   findPreviousExtractedValue,
@@ -139,5 +140,34 @@ describe('extraction helpers', () => {
     expect(px.left).toBeCloseTo(119, 5)
     expect(px.top).toBeCloseTo(168.4, 5)
     expect(px.left / meta.imageWidth).toBeCloseTo(pct.left / 100, 6)
+  })
+
+  it('uses exact backend conflicting_field_keys instead of guessing from value differences', () => {
+    const base = {
+      id: 1,
+      quantity_raw: '99',
+      quantity_norm: '99',
+      quantity_corrected: '40',
+      unit_price_raw: '750.00',
+      unit_price_norm: '750.00',
+      unit_price_corrected: '500.00',
+      validation_flags: ['correction_conflict'],
+    } as unknown as LineItem
+
+    // Quantity conflict only.
+    expect(conflictingFieldKeys({ ...base, conflicting_field_keys: ['quantity'] })).toEqual(['quantity'])
+
+    // Quantity deliberately kept (still differs from norm), unit_price unresolved -> unit_price ONLY.
+    expect(conflictingFieldKeys({ ...base, conflicting_field_keys: ['unit_price'] })).toEqual(['unit_price'])
+    expect(correctedDiffersFromNorm(base, 'quantity')).toBe(true)
+
+    // All conflicts resolved -> empty list.
+    expect(conflictingFieldKeys({ ...base, conflicting_field_keys: [] })).toEqual([])
+    expect(
+      conflictingFieldKeys({ ...base, validation_flags: null, conflicting_field_keys: ['unit_price'] }),
+    ).toEqual([])
+
+    // Never guess from value differences when conflicting_field_keys is absent.
+    expect(conflictingFieldKeys(base)).toEqual([])
   })
 })

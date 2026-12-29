@@ -37,6 +37,7 @@ from app.services.ingest import (
     _line_correction_matches,
     delete_document,
     document_reconciliation_status,
+    open_line_conflict_keys,
     process_document,  # noqa: F401  (kept discoverable for service tests)
 )
 from app.services.jobs import (
@@ -69,6 +70,20 @@ def _document_out(db: Session, doc: Document) -> DocumentOut:
     return DocumentOut.from_document(doc, document_reconciliation_status(db, doc))
 
 
+def _line_item_out(db: Session, item: LineItem) -> LineItemOut:
+    out = LineItemOut.model_validate(item)
+    if "correction_conflict" in (item.validation_flags or []):
+        open_keys = open_line_conflict_keys(db, item.id)
+        out.conflicting_field_keys = [
+            key
+            for key in RAW_LINE_KEYS
+            if key in open_keys and getattr(item, f"{key}_corrected") is not None
+        ]
+    else:
+        out.conflicting_field_keys = []
+    return out
+
+
 def _extraction_out(db: Session, doc: Document) -> ExtractionOut:
     return ExtractionOut(
         document_id=doc.id,
@@ -82,7 +97,7 @@ def _extraction_out(db: Session, doc: Document) -> ExtractionOut:
         error_message=doc.error_message,
         extraction_warnings=doc.extraction_warnings,
         fields=[ExtractedFieldOut.model_validate(f) for f in doc.extracted_fields],
-        line_items=[LineItemOut.model_validate(item) for item in doc.line_items],
+        line_items=[_line_item_out(db, item) for item in doc.line_items],
     )
 
 
@@ -464,7 +479,12 @@ def resolve_conflict(
         flags = list(item.validation_flags or [])
         attr = f"{payload.key}_corrected"
         corrected = getattr(item, attr)
-        if "correction_conflict" not in flags or corrected is None:
+        open_keys = open_line_conflict_keys(db, item.id)
+        if (
+            "correction_conflict" not in flags
+            or corrected is None
+            or (open_keys and payload.key not in open_keys)
+        ):
             raise AppError(
                 422,
                 "conflict_not_found",
@@ -479,14 +499,16 @@ def resolve_conflict(
         }
         if payload.decision == "accept_extraction":
             setattr(item, attr, None)
-        remaining = []
-        for key in RAW_LINE_KEYS:
-            value = getattr(item, f"{key}_corrected")
-            norm_value = getattr(item, f"{key}_norm")
-            if value is not None and (
-                norm_value is None or not _line_correction_matches(key, value, norm_value)
-            ):
-                remaining.append(key)
+        open_keys.discard(payload.key)
+        remaining = [
+            key
+            for key in RAW_LINE_KEYS
+            if key in open_keys
+            and getattr(item, f"{key}_corrected") is not None
+            and not _line_correction_matches(
+                key, getattr(item, f"{key}_corrected"), getattr(item, f"{key}_norm")
+            )
+        ]
         new_flags = [flag for flag in flags if flag != "correction_conflict"]
         if remaining:
             new_flags.append("correction_conflict")

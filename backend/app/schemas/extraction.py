@@ -70,6 +70,7 @@ class LineItemOut(BaseModel):
     needs_review: bool
     corrected_by: str | None
     corrected_at: datetime | None
+    conflicting_field_keys: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 

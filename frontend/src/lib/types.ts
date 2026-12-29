@@ -89,6 +89,7 @@ export type LineItem = {
   needs_review: boolean
   corrected_by: string | null
   corrected_at: string | null
+  conflicting_field_keys?: LineKey[]
 } & {
   [K in LineKey as `${K}_raw`]: string | null
 } & {
