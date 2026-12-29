@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 DocumentType = Literal["purchase_order", "goods_received_note", "supplier_tax_invoice", "unknown"]
 
@@ -67,5 +67,7 @@ class DocumentList(BaseModel):
 
 
 class DocumentTypePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     document_type: DocumentType
     reason: str | None = Field(default=None, max_length=500)

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TransactionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     po_document_id: int | None = None
     grn_document_id: int | None = None
     invoice_document_id: int | None = None
@@ -16,6 +18,8 @@ class TransactionCreate(BaseModel):
 
 
 class TransactionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     po_document_id: int | None = None
     grn_document_id: int | None = None
     invoice_document_id: int | None = None

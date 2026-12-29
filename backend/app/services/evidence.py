@@ -11,29 +11,56 @@ from pathlib import Path
 
 import pymupdf
 
-from app.config import Settings
+from app.config import DEFAULT_MAX_IMAGE_PIXELS, DEFAULT_MAX_PDF_PAGE_POINTS, Settings
 from app.errors import AppError
+from app.services.storage import ensure_contained, validate_storage_key
 
 RENDER_SCALE = 2.0
 
 
-def _image_dimensions(data: bytes, media_type: str) -> tuple[int, int]:
+def _check_pixel_cap(width: int, height: int, max_pixels: int) -> None:
+    if width <= 0 or height <= 0:
+        raise AppError(400, "corrupted_image", "The image has invalid dimensions.")
+    if width * height > max_pixels:
+        raise AppError(
+            400,
+            "image_too_large",
+            f"The image dimensions exceed the maximum allowed size ({max_pixels:,} pixels).",
+        )
+
+
+def _image_dimensions(
+    data: bytes,
+    media_type: str,
+    *,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> tuple[int, int]:
     try:
         pix = pymupdf.Pixmap(data)
         width, height = int(pix.width), int(pix.height)
         pix = None
     except Exception as exc:
         raise AppError(400, "corrupted_image", "The image cannot be read.") from exc
-    if width <= 0 or height <= 0:
-        raise AppError(400, "corrupted_image", "The image has invalid dimensions.")
+    _check_pixel_cap(width, height, max_pixels)
     return width, height
 
 
 def page_cache_path(settings: Settings, storage_key: str, page_number: int) -> Path:
-    return settings.pages_dir / Path(storage_key).stem / f"page_{page_number:04d}.png"
+    key = validate_storage_key(storage_key)
+    if not isinstance(page_number, int) or page_number < 1:
+        raise ValueError("Invalid page number.")
+    stem = key.split(".", 1)[0]
+    candidate = settings.pages_dir / stem / f"page_{page_number:04d}.png"
+    return ensure_contained(settings.pages_dir, candidate)
 
 
-def render_pdf_page(data: bytes, page_number: int) -> tuple[bytes, dict]:
+def render_pdf_page(
+    data: bytes,
+    page_number: int,
+    *,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+    max_page_points: float = DEFAULT_MAX_PDF_PAGE_POINTS,
+) -> tuple[bytes, dict]:
     """Render one PDF page to PNG without OCR. Page numbers are 1-based."""
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
@@ -51,6 +78,17 @@ def render_pdf_page(data: bytes, page_number: int) -> tuple[bytes, dict]:
             )
         page = doc[page_number - 1]
         rect = page.rect
+        if rect.width <= 0 or rect.height <= 0:
+            raise AppError(400, "corrupted_pdf", "The PDF page has invalid dimensions.")
+        if rect.width > max_page_points or rect.height > max_page_points:
+            raise AppError(
+                400,
+                "pdf_page_too_large",
+                "The PDF page dimensions exceed the maximum supported size for rendering.",
+            )
+        est_width = int(rect.width * RENDER_SCALE) + 1
+        est_height = int(rect.height * RENDER_SCALE) + 1
+        _check_pixel_cap(est_width, est_height, max_pixels)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(RENDER_SCALE, RENDER_SCALE), alpha=False)
         png = pix.tobytes("png")
         return png, {
@@ -70,11 +108,17 @@ def pending_encryption(doc) -> bool:
     return bool(getattr(doc, "needs_pass", False))
 
 
-def image_page_info(data: bytes, media_type: str, page_number: int) -> dict:
+def image_page_info(
+    data: bytes,
+    media_type: str,
+    page_number: int,
+    *,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> dict:
     """An uploaded PNG or JPEG has one viewable page: the image itself."""
     if page_number != 1:
         raise AppError(404, "page_not_found", "Image documents have one page only.")
-    width, height = _image_dimensions(data, media_type)
+    width, height = _image_dimensions(data, media_type, max_pixels=max_pixels)
     return {
         "page": 1,
         "page_count": 1,

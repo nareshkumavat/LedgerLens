@@ -21,6 +21,9 @@ PRIVACY_CLAIM = "Your documents never leave your computer."
 
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_MAX_PDF_PAGES = 20
+DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP cap against decompression bombs
+DEFAULT_MAX_PDF_PAGE_POINTS = 2500.0  # ~88 cm max side length; prevents huge pixmaps
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1", "testserver")
 ALLOWED_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
 
 
@@ -34,6 +37,9 @@ class Settings:
     frontend_dist: Path = field(default_factory=lambda: PROJECT_ROOT / "frontend" / "dist")
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES
+    max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
+    max_pdf_page_points: float = DEFAULT_MAX_PDF_PAGE_POINTS
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
     extractor_version: str = "native-pdf-v1"
     ruleset_version: str = "v1"
     # Description similarity threshold (0-100) and ambiguity margin in points.
@@ -76,6 +82,8 @@ class Settings:
         data_dir = os.environ.get("LEDGERLENS_DATA_DIR")
         max_bytes = os.environ.get("LEDGERLENS_MAX_UPLOAD_BYTES")
         max_pages = os.environ.get("LEDGERLENS_MAX_PDF_PAGES")
+        max_pixels = os.environ.get("LEDGERLENS_MAX_IMAGE_PIXELS")
+        max_page_points = os.environ.get("LEDGERLENS_MAX_PDF_PAGE_POINTS")
         fuzzy_threshold = os.environ.get("LEDGERLENS_FUZZY_THRESHOLD")
         fuzzy_margin = os.environ.get("LEDGERLENS_FUZZY_MARGIN")
         kwargs: dict = {}
@@ -85,6 +93,10 @@ class Settings:
             kwargs["max_upload_bytes"] = int(max_bytes)
         if max_pages:
             kwargs["max_pdf_pages"] = int(max_pages)
+        if max_pixels:
+            kwargs["max_image_pixels"] = int(max_pixels)
+        if max_page_points:
+            kwargs["max_pdf_page_points"] = float(max_page_points)
         if fuzzy_threshold:
             kwargs["fuzzy_threshold"] = float(fuzzy_threshold)
         if fuzzy_margin:

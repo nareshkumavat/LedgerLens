@@ -64,7 +64,15 @@ def _validate_pdf(data: bytes, settings: Settings) -> tuple[int, str]:
         first_page_text = ""
         for index in range(page_count):
             page = doc[index]
-            _ = page.rect  # forces page loading; a broken page raises here
+            rect = page.rect  # forces page loading; a broken page raises here
+            if rect.width <= 0 or rect.height <= 0:
+                raise AppError(400, "corrupted_pdf", "The PDF file contains a page with invalid dimensions.")
+            if rect.width > settings.max_pdf_page_points or rect.height > settings.max_pdf_page_points:
+                raise AppError(
+                    400,
+                    "pdf_page_too_large",
+                    "The PDF contains a page whose dimensions exceed the maximum supported size.",
+                )
             if index == 0:
                 first_page_text = page.get_text("text")
         return page_count, first_page_text
@@ -76,18 +84,24 @@ def _validate_pdf(data: bytes, settings: Settings) -> tuple[int, str]:
         doc.close()
 
 
-def _validate_png(data: bytes) -> None:
+def _validate_png(data: bytes, settings: Settings) -> None:
     if len(data) < 33 or data[12:16] != b"IHDR":
         raise AppError(400, "corrupted_image", "The PNG file is damaged or cannot be read.")
     width = int.from_bytes(data[16:20], "big")
     height = int.from_bytes(data[20:24], "big")
     if width <= 0 or height <= 0:
         raise AppError(400, "corrupted_image", "The PNG file has invalid dimensions.")
+    if width * height > settings.max_image_pixels:
+        raise AppError(
+            400,
+            "image_too_large",
+            f"The image dimensions exceed the maximum allowed size ({settings.max_image_pixels:,} pixels).",
+        )
     if data.rfind(b"IEND") < 0:
         raise AppError(400, "corrupted_image", "The PNG file is incomplete or damaged.")
 
 
-def _validate_jpeg(data: bytes) -> None:
+def _validate_jpeg(data: bytes, settings: Settings) -> None:
     """Check JPEG marker structure and read the frame size."""
     if not data.startswith(JPEG_SIGNATURE) or not data.rstrip().endswith(b"\xff\xd9"):
         raise AppError(400, "corrupted_image", "The JPEG file is damaged or cannot be read.")
@@ -123,6 +137,12 @@ def _validate_jpeg(data: bytes) -> None:
         raise AppError(400, "corrupted_image", "The JPEG file is damaged or cannot be read.") from exc
     if width <= 0 or height <= 0:
         raise AppError(400, "corrupted_image", "The JPEG file has invalid dimensions.")
+    if width * height > settings.max_image_pixels:
+        raise AppError(
+            400,
+            "image_too_large",
+            f"The image dimensions exceed the maximum allowed size ({settings.max_image_pixels:,} pixels).",
+        )
 
 
 def validate_upload(filename: str | None, data: bytes, settings: Settings) -> ValidationResult:
@@ -172,7 +192,7 @@ def validate_upload(filename: str | None, data: bytes, settings: Settings) -> Va
             first_page_text=first_text,
         )
     if signature == "png":
-        _validate_png(data)
+        _validate_png(data, settings)
         return ValidationResult(
             original_filename=original_name,
             extension=".png",
@@ -180,7 +200,7 @@ def validate_upload(filename: str | None, data: bytes, settings: Settings) -> Va
             page_count=None,
             first_page_text=None,
         )
-    _validate_jpeg(data)
+    _validate_jpeg(data, settings)
     return ValidationResult(
         original_filename=original_name,
         extension=".jpg",

@@ -9,11 +9,12 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 TWO_PLACES = Decimal("0.01")
+MAX_ABS_DECIMAL = Decimal("1e15")
 _MONEY_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{2,3})*|\d+)(?:\.\d+)?$")
 
 
 def parse_decimal(value, field: str = "value") -> Decimal:
-    """Convert a decimal string to Decimal. Reject floats and bad text."""
+    """Convert a decimal string to Decimal. Reject floats, NaN/Inf, extremes and bad text."""
     if isinstance(value, float):
         raise ValueError(f"{field} must not be a binary float.")
     if value is None or isinstance(value, bool):
@@ -22,9 +23,17 @@ def parse_decimal(value, field: str = "value") -> Decimal:
     if not text:
         raise ValueError(f"{field} is empty.")
     try:
-        return Decimal(text)
+        number = Decimal(text)
     except InvalidOperation as exc:
         raise ValueError(f"{field} is not a valid decimal value.") from exc
+    if not number.is_finite():
+        raise ValueError(f"{field} must be a finite decimal value.")
+    if abs(number) > MAX_ABS_DECIMAL:
+        raise ValueError(f"{field} exceeds the supported numeric range.")
+    exp = number.as_tuple().exponent
+    if isinstance(exp, int) and number != 0 and (exp < -100 or exp > 15):
+        raise ValueError(f"{field} has an unsupported decimal exponent.")
+    return number
 
 
 def normalize_money(value, field: str = "amount") -> str:

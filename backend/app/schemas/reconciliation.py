@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.transaction import TransactionOut
 
@@ -95,6 +95,8 @@ class ReconciliationResultOut(BaseModel):
 
 
 class FindingReviewPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     reviewed: bool = True
     decision: Literal["false_positive", "accepted_exception"] | None = None
     reason: str | None = Field(default=None, max_length=1000)

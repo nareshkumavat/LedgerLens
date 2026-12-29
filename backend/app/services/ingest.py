@@ -760,10 +760,18 @@ def delete_document(
 
     # A deleted linked document leaves the transaction incomplete. Earlier runs
     # and findings stay for history, but their source evidence is now unavailable.
+    affected_run_ids: list[int] = []
     if linked_transaction_id is not None:
-        from app.models import Transaction
+        from app.models import ReconciliationRun, Transaction
         from app.services.transactions import missing_document_types
 
+        affected_run_ids = list(
+            session.scalars(
+                select(ReconciliationRun.id).where(
+                    ReconciliationRun.transaction_id == linked_transaction_id
+                )
+            ).all()
+        )
         transaction = session.get(Transaction, linked_transaction_id)
         if transaction is not None:
             session.expire(transaction, ["documents"])
@@ -790,4 +798,9 @@ def delete_document(
 
     storage.delete(storage_key)
     storage.delete_derived_pages(storage_key)
+    if affected_run_ids:
+        from app.services.report import remove_cached_report_for_run
+
+        for run_id in affected_run_ids:
+            remove_cached_report_for_run(settings, run_id)
     return True

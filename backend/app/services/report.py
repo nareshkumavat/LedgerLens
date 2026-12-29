@@ -637,12 +637,39 @@ def _build_pdf(result, run: ReconciliationRun, transaction: Transaction, doc_map
     return buffer.getvalue()
 
 
+def report_filename(settings: Settings, run_id: int) -> str:
+    raw = f"{settings.app_name.lower()}-report-run-{int(run_id)}.pdf"
+    return "".join(ch for ch in raw if ch.isalnum() or ch in "-_.")
+
+
+def report_path(settings: Settings, run_id: int) -> Path:
+    from app.services.storage import ensure_contained
+
+    filename = report_filename(settings, run_id)
+    return ensure_contained(settings.reports_dir, settings.reports_dir / filename)
+
+
+def remove_cached_report_for_run(settings: Settings, run_id: int) -> bool:
+    """Remove a cached PDF report file if present without altering DB run history."""
+    try:
+        path = report_path(settings, run_id)
+    except ValueError:
+        return False
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def generate_report_pdf(
     session: Session,
     settings: Settings,
     run_id: int,
 ) -> tuple[bytes, str]:
     """Generate the PDF for a saved run, store it locally and write an audit event."""
+    from app.services.storage import atomic_write_bytes
+
     run = session.get(ReconciliationRun, run_id)
     if run is None:
         raise AppError(404, "reconciliation_run_not_found", "Reconciliation run not found.")
@@ -656,11 +683,9 @@ def generate_report_pdf(
         doc_map[linked.id] = linked
 
     pdf = _build_pdf(result, run, transaction, doc_map, settings)
-    filename = f"{settings.app_name.lower()}-report-run-{run.id}.pdf"
-    filename = "".join(ch for ch in filename if ch.isalnum() or ch in "-_.")
-    settings.reports_dir.mkdir(parents=True, exist_ok=True)
-    path: Path = settings.reports_dir / filename
-    path.write_bytes(pdf)
+    filename = report_filename(settings, run.id)
+    path = report_path(settings, run.id)
+    atomic_write_bytes(path, pdf)
 
     record_audit(
         session,

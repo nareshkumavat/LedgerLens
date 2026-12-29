@@ -308,22 +308,36 @@ def get_document_page(
         raise AppError(404, "file_not_found", "The stored file is not available.") from exc
 
     if doc.media_type == "application/pdf":
-        cache = page_cache_path(settings, doc.storage_key, page_number)
+        from app.services.storage import atomic_write_bytes
+
+        try:
+            cache = page_cache_path(settings, doc.storage_key, page_number)
+        except ValueError as exc:
+            raise AppError(404, "file_not_found", "The stored file is not available.") from exc
         if cache.is_file():
             # Read dimensions from the cached render via PyMuPDF.
             png = cache.read_bytes()
             info = _page_info_from_pdf(data, page_number)
             info["image_width"], info["image_height"] = _png_dimensions(png)
         else:
-            png, info = render_pdf_page(data, page_number)
+            png, info = render_pdf_page(
+                data,
+                page_number,
+                max_pixels=settings.max_image_pixels,
+                max_page_points=settings.max_pdf_page_points,
+            )
             try:
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_bytes(png)
+                atomic_write_bytes(cache, png)
             except OSError:
                 pass
         media_type = "image/png"
     else:
-        info = image_page_info(data, doc.media_type, page_number)
+        info = image_page_info(
+            data,
+            doc.media_type,
+            page_number,
+            max_pixels=settings.max_image_pixels,
+        )
         png = data
         media_type = doc.media_type
 

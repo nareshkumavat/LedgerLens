@@ -1,9 +1,9 @@
 # LedgerLens — Decision Log
 
 **Created:** 28 December 2026
-**Last updated:** 29 December 2026 (Phase 2B)
+**Last updated:** 29 December 2026 (Phase 1E security, privacy and data lifecycle hardening)
 **Owner:** Project team (3 students, Parul University)
-**Status:** Phase 1, Phase 2A and Phase 2B complete. Backend has upload, native extraction, transactions, line matching, deterministic ruleset v1, duplicate lookup, finding review and reconciliation results. Frontend, OCR and PDF report do not exist yet.
+**Status:** Phases 1A–1E hardening completed on top of the Phase 2B/3/4 backend (`0.3.0`) and frontend (`0.4.0`). Native PDF extraction, three-way reconciliation, PDF evidence viewer, ReportLab PDF reports, job recovery/concurrency protection, browser verification, and local security/data-lifecycle controls are implemented. OCR remains unintegrated in the backend.
 
 This file records the project decisions, the reason for each decision, and the
 remaining open matters. `docs/PROJECT_BRIEF.md` holds the full agreed
@@ -401,3 +401,61 @@ Generated sample files are reproducible from the generator and are ignored by Gi
 | Timeline risk | Risk | About 31 days remain from 28 December 2026 to the expo. Phase 1 finished on day 1; Phase 2B finished on 29 December 2026. P0 UI features and offline testing still need the January plan. Do not add OCR or P1 extras before P0 is stable. |
 
 **Change rule:** change a CONFIRMED decision only with an explicit owner instruction, and record the date, the change and the reason in this file.
+
+---
+
+## 8. Phases 1A–1E hardening and security decisions (29 December 2026)
+
+### 8.1 Completed hardening summary
+
+| Phase | Scope | Commit |
+|---|---|---|
+| Phase 1A–1A.3 | Reconciliation correctness: document-role attribution, unit-mismatch separation from ambiguous identity, missing-value wording without literal `None`, and independent per-document arithmetic checks on ambiguous, missing-invoice, and standalone GRN lines. | `614b772e97fb10a8bb303ba061c84d132a18d995` |
+| Phase 1B.1–1B.1.1 | Preservation of unresolved header and line-item correction conflicts across repeated reprocessing, plus exact `conflicting_field_keys` API field and frontend display. | `67f6aa417831908f44677857b957b1ff` |
+| Phase 1B.2–1B.2.1 | Duplicate detection synchronized to effective invoice identity (`corrected_value` → `normalised_value` → `raw_value`), clearing stale lookup columns on field disappearance and covering historical stale documents. | `59759e1d7634e1fc6960957ad97c36221bc573c4` |
+| Phase 1C.1–1C.1.1 | Startup recovery of interrupted `queued`/`running` jobs (`recover_stale_jobs()`), terminal-state protection against uncertain commits, accurate failure messages, and documented single-instance assumption per SQLite file. | `c912d80faafc265126e42c5bc5e144c6c2abfade` |
+| Phase 1C.2 | Atomic job enqueue via SQLite partial unique index `uq_jobs_active_target_type` on `(target_type, target_id, job_type)` where `state IN ('queued', 'running')`. | `0ad7f492ee1089a4aa3d2e5340703476e95468b9` |
+| Phase 1D.1–1D.2 | Stabilized document deletion integration flow, fixed evidence viewer abort/stale-page issues, added inline SVG favicon, set `X-Content-Type-Options: nosniff` and `RENDER_SCALE`, and ran headless Chrome CDP verification. | `317a7a83817011cef94b9578e1be56241e1a3cfc`, `1ebdd70c207b67e7e71c26a6573d8a6bb108d545` |
+| Phase 1E | Security, privacy, input-validation, resource-cap, and data-lifecycle hardening documented below. | Pending commit |
+
+### 8.2 Threat model and Phase 1E controls
+
+Assumed deployment model: single-user local desktop app bound to loopback (`127.0.0.1`). Multi-user authentication and remote/LAN hosting are out of scope for the MVP.
+
+| Threat | Control implemented |
+|---|---|
+| DNS rebinding against local backend | `local_security_middleware` in `backend/app/main.py` validates the `Host` header against `Settings.allowed_hosts` (`127.0.0.1`, `localhost`, `::1`, `testserver`) and returns `400 invalid_host` for non-local hosts. `X-Forwarded-Host` is ignored. Network binding itself remains controlled by the launch command (`--host 127.0.0.1`). |
+| Cross-origin browser CSRF against state-changing APIs | On `POST`, `PUT`, `PATCH`, and `DELETE`, `local_security_middleware` rejects `Origin: null` and any non-local origin with `403 untrusted_origin`. No wildcard CORS headers are emitted. |
+| Path traversal or symlink escape in local storage/cache/report paths | `validate_storage_key()` uses `\A...\Z` (`fullmatch`), `ensure_contained()` resolves and checks `is_relative_to()` strictly inside the root directory, `pages_dir_for()` never falls back to `self.pages_dir`, `page_cache_path()` validates both storage key and `page_number >= 1`, and `report_path()` enforces containment inside `data/reports/`. |
+| Partial/corrupted writes on page cache and report PDFs | `atomic_write_bytes()` writes to a sibling `.tmp-*.part` file and commits with `os.replace()`, cleaning up the temp file on failure. |
+| Image/PDF decompression bombs and huge pixmap allocation | `DEFAULT_MAX_IMAGE_PIXELS = 40_000_000` (`LEDGERLENS_MAX_IMAGE_PIXELS`) and `DEFAULT_MAX_PDF_PAGE_POINTS = 2500.0` (`LEDGERLENS_MAX_PDF_PAGE_POINTS`) are enforced during upload validation (`validate.py`) and again inside `render_pdf_page()` and `image_page_info()` (`evidence.py`). |
+| Unexpected request fields and unbounded/non-finite numeric input | `ConfigDict(extra="forbid")` added to `DocumentTypePatch`, `FieldCorrection`, `LineItemPatch`, `ExtractionPatch`, `ConflictResolution`, `TransactionCreate`, `TransactionPatch`, and `FindingReviewPatch`; `max_length` added to `LineItemPatch` string fields; `parse_decimal()` rejects `NaN`, `Infinity`, `-Infinity`, `sNaN`, magnitudes `> 1e15`, and extreme exponents (`< -100` or `> 15` for non-zero numbers). |
+| Sensitive leakage via headers or unhandled errors | `local_security_middleware` sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; file, page, and report routes already send `Cache-Control: private, no-store`; `unhandled_error_handler` returns a generic `500 internal_error` JSON body with no paths or tracebacks. |
+
+### 8.3 Data lifecycle and deletion policy
+
+All runtime artifacts stay under `Settings.data_dir` (default `data/`), excluded from Git. No document content is sent to external services, and no browser storage (`localStorage`, `sessionStorage`, `indexedDB`, or service worker) is used.
+
+| Artifact | Location | On confirmed `DELETE /api/documents/{id}?confirm=true` |
+|---|---|---|
+| Original uploaded PDF/image | `data/uploads/<32-hex>.<ext>` | Deleted from disk. |
+| Cached rendered page PNGs | `data/pages/<32-hex>/` | Directory removed recursively. |
+| Extracted header fields & line items | SQLite `extracted_fields`, `line_items` | Deleted via DB cascade (`item_matches` line FKs set to `NULL`). |
+| Processing jobs | SQLite `jobs` | Deleted for that document. |
+| Content-bearing audit rows | SQLite `audit_logs` (document, field, line entities) | Deleted; one non-sensitive `document_deleted` metadata row is recorded. |
+| Reconciliation runs & findings | SQLite `reconciliation_runs`, `findings` | **Preserved** intentionally for audit/history traceability; linked transaction returns to `Incomplete`. |
+| Cached generated PDF reports | `data/reports/<app>-report-run-<id>.pdf` | **Deleted** for all runs of the linked transaction so stale copies containing deleted-document content do not linger. Calling `GET /api/reports/{run_id}` later regenerates the report from DB history with `"Deleted after this run"` / `"Deleted - evidence unavailable"`. |
+
+Deletion removes application-managed files and rows only; as required by Decision #2, LedgerLens does **not** claim forensic or guaranteed permanent erasure from disk media, OS caches, backups, or SQLite free pages.
+
+### 8.4 Offline behaviour, package versions, and remaining limitations
+
+- **Offline distinction:** While the local FastAPI backend is running on `127.0.0.1`, all application routes, assets, evidence rendering, reconciliation, and report downloads work without internet access or external URLs. However, there is no service worker; reloading the browser when the local backend server is stopped fails to load the app.
+- **Package versions:** Backend version `0.3.0` (`backend/app/config.py`) and frontend version `0.4.0` (`frontend/package.json`) are maintained independently as separate package versions.
+- **Remaining limitations:**
+  - Single-user local design with no login/authentication.
+  - Startup job recovery assumes a single backend process per SQLite database file (documented in `backend/app/main.py`; not enforced by an OS file lock).
+  - SQLite runs in default `journal_mode=delete` (with SQLAlchemy/SQLite default timeout behaviour) rather than WAL mode.
+  - No OCR engine is integrated into the backend yet; scanned PDFs and image uploads remain `requires_ocr`.
+  - No `README.md` exists at the repository root; `docs/DECISIONS.md` and `docs/PROJECT_BRIEF.md` serve as the authoritative technical documentation.
+  - `backend/app/main.py` does not add custom security middleware headers to `500` responses emitted outside `BaseHTTPMiddleware` (though `unhandled_error_handler` still returns a clean generic JSON payload without tracebacks or paths).

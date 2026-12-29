@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ExtractedFieldOut(BaseModel):
@@ -91,26 +91,32 @@ class ExtractionOut(BaseModel):
 
 
 class FieldCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     field_name: str = Field(min_length=1, max_length=64)
     corrected_value: str | None = Field(default=None, max_length=2000)
 
 
 class LineItemPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: int
-    sku: str | None = None
-    description: str | None = None
-    unit: str | None = None
-    quantity: str | None = None
-    ordered_qty: str | None = None
-    received_qty: str | None = None
-    accepted_qty: str | None = None
-    rejected_qty: str | None = None
-    unit_price: str | None = None
-    tax_rate: str | None = None
-    line_amount: str | None = None
+    sku: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=2000)
+    unit: str | None = Field(default=None, max_length=16)
+    quantity: str | None = Field(default=None, max_length=32)
+    ordered_qty: str | None = Field(default=None, max_length=32)
+    received_qty: str | None = Field(default=None, max_length=32)
+    accepted_qty: str | None = Field(default=None, max_length=32)
+    rejected_qty: str | None = Field(default=None, max_length=32)
+    unit_price: str | None = Field(default=None, max_length=32)
+    tax_rate: str | None = Field(default=None, max_length=16)
+    line_amount: str | None = Field(default=None, max_length=32)
 
 
 class ExtractionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     fields: list[FieldCorrection] = Field(default_factory=list)
     line_items: list[LineItemPatch] = Field(default_factory=list)
     reason: str | None = Field(default=None, max_length=500)
@@ -118,6 +124,8 @@ class ExtractionPatch(BaseModel):
 
 class ConflictResolution(BaseModel):
     """Deliberate user choice for one reprocessing conflict."""
+
+    model_config = ConfigDict(extra="forbid")
 
     target: Literal["field", "line_item"]
     field_name: str | None = Field(default=None, max_length=64)

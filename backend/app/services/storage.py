@@ -1,14 +1,48 @@
 """Private file storage. Files live under data/uploads and are never served directly."""
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import shutil
+import tempfile
 from pathlib import Path
 
 from app.config import Settings
 
-_KEY_RE = re.compile(r"^[0-9a-f]{32}\.(pdf|png|jpg)$")
+_KEY_RE = re.compile(r"\A[0-9a-f]{32}\.(pdf|png|jpg)\Z")
+
+
+def validate_storage_key(storage_key: str) -> str:
+    if not isinstance(storage_key, str) or not _KEY_RE.fullmatch(storage_key):
+        raise ValueError("Invalid storage key.")
+    return storage_key
+
+
+def ensure_contained(root: Path, candidate: Path) -> Path:
+    """Resolve both paths and ensure candidate stays strictly inside root."""
+    root_resolved = root.resolve()
+    candidate_resolved = candidate.resolve()
+    if candidate_resolved == root_resolved or not candidate_resolved.is_relative_to(root_resolved):
+        raise ValueError("Path escapes its storage root.")
+    return candidate_resolved
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes via a sibling temp file and os.replace()."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".part")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class Storage:
@@ -26,7 +60,7 @@ class Storage:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(5):
             key = f"{secrets.token_hex(16)}{ext}"
-            path = self.uploads_dir / key
+            path = ensure_contained(self.uploads_dir, self.uploads_dir / key)
             try:
                 with open(path, "xb") as handle:
                     handle.write(data)
@@ -36,9 +70,8 @@ class Storage:
         raise RuntimeError("Could not allocate a storage file name.")
 
     def path_for(self, storage_key: str) -> Path:
-        if not _KEY_RE.match(storage_key):
-            raise ValueError("Invalid storage key.")
-        return self.uploads_dir / storage_key
+        key = validate_storage_key(storage_key)
+        return ensure_contained(self.uploads_dir, self.uploads_dir / key)
 
     def exists(self, storage_key: str) -> bool:
         try:
@@ -62,12 +95,14 @@ class Storage:
             return False
 
     def pages_dir_for(self, storage_key: str) -> Path:
-        try:
-            stem = Path(storage_key).stem
-        except ValueError:
-            return self.pages_dir
-        return self.pages_dir / stem
+        key = validate_storage_key(storage_key)
+        stem = key.split(".", 1)[0]
+        return ensure_contained(self.pages_dir, self.pages_dir / stem)
 
     def delete_derived_pages(self, storage_key: str) -> None:
-        """Remove derived page images for a document if any exist."""
-        shutil.rmtree(self.pages_dir_for(storage_key), ignore_errors=True)
+        """Remove derived page images for a valid document storage key only."""
+        try:
+            target = self.pages_dir_for(storage_key)
+        except ValueError:
+            return
+        shutil.rmtree(target, ignore_errors=True)
