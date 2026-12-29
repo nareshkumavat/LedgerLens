@@ -1,0 +1,7 @@
+# Phase 1 tooling versions (pinned on 28 December 2026).
+# Install into the project virtual environment:
+#   python -m venv .venv
+#   .venv/Scripts/python.exe -m pip install -r tools/requirements.txt
+reportlab==5.2.0
+pymupdf==2.3
+pytest==9.2.0

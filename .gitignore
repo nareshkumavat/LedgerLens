@@ -1,0 +1,50 @@
+# Local Python environments
+.venv/
+.venv-*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local application data (never commit)
+data/
+/models/
+
+# OCR experiment downloads and model caches
+.ocr_cache/
+*.onnx
+
+# Generated sample outputs (regenerate with tools/generate_samples.py)
+samples/demo_clean/*.pdf
+samples/ground_truth/*.json
+samples/specs/*.json
+samples/ocr_probe/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# OS / editor files
+Thumbs.db
+.DS_Store
+
+# Frontend dependencies and build outputs
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Secrets and local environment files
+.env
+.env.*
+
+# SQLite journal/sidecar files and logs
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+
+# Local tool / attachment directories
+.cloud-attachments/
+.freebuff/
+

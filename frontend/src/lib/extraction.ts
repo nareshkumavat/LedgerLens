@@ -1,0 +1,226 @@
+import type {
+  EvidenceItem,
+  ExtractedField,
+  Finding,
+  ItemMatch,
+  LineItem,
+  LineKey,
+  ReconciliationResult,
+} from './types'
+
+export const NUMERIC_LINE_KEYS: LineKey[] = [
+  'quantity',
+  'ordered_qty',
+  'received_qty',
+  'accepted_qty',
+  'rejected_qty',
+  'unit_price',
+  'line_amount',
+  'tax_rate',
+]
+
+export const LINE_KEYS: LineKey[] = [
+  'sku',
+  'description',
+  'unit',
+  'quantity',
+  'ordered_qty',
+  'received_qty',
+  'accepted_qty',
+  'rejected_qty',
+  'unit_price',
+  'tax_rate',
+  'line_amount',
+]
+
+function clean(value: string | null | undefined): string {
+  if (value === null || value === undefined) return ''
+  return String(value).trim()
+}
+
+export function fieldEffective(field: ExtractedField): string | null {
+  const value = field.corrected_value ?? field.normalised_value ?? field.raw_value
+  return value === null || value === undefined || String(value).trim() === '' ? null : String(value)
+}
+
+export function fieldEffectiveLabel(field: ExtractedField): string {
+  return fieldEffective(field) ?? '-'
+}
+
+export function lineValue(item: LineItem, key: LineKey): string | null {
+  const corrected = item[`${key}_corrected` as keyof LineItem] as string | null | undefined
+  if (corrected !== null && corrected !== undefined && String(corrected).trim() !== '') {
+    return String(corrected)
+  }
+  const norm = item[`${key}_norm` as keyof LineItem] as string | null | undefined
+  if (norm !== null && norm !== undefined && String(norm).trim() !== '') return String(norm)
+  const raw = item[`${key}_raw` as keyof LineItem] as string | null | undefined
+  if (raw !== null && raw !== undefined && String(raw).trim() !== '') return String(raw)
+  return null
+}
+
+export function lineRaw(item: LineItem, key: LineKey): string | null {
+  return (item[`${key}_raw` as keyof LineItem] as string | null) ?? null
+}
+
+export function lineNorm(item: LineItem, key: LineKey): string | null {
+  return (item[`${key}_norm` as keyof LineItem] as string | null) ?? null
+}
+
+export function lineCorrected(item: LineItem, key: LineKey): string | null {
+  return (item[`${key}_corrected` as keyof LineItem] as string | null) ?? null
+}
+
+export function quantityKeyForDocument(documentType: string): LineKey {
+  return documentType === 'goods_received_note' ? 'accepted_qty' : 'quantity'
+}
+
+export function correctedDiffersFromNorm(item: LineItem, key: LineKey): boolean {
+  const corrected = lineCorrected(item, key)
+  if (corrected === null || corrected.trim() === '') return false
+  const norm = lineNorm(item, key)
+  if (norm === null || norm.trim() === '') return true
+  if (NUMERIC_LINE_KEYS.includes(key)) {
+    const a = Number(String(corrected).replace(/,/g, ''))
+    const b = Number(String(norm).replace(/,/g, ''))
+    if (Number.isFinite(a) && Number.isFinite(b)) return a !== b
+  }
+  if (key === 'sku' || key === 'unit') {
+    return corrected.toUpperCase().replace(/\s+/g, ' ').trim() !== norm.toUpperCase().replace(/\s+/g, ' ').trim()
+  }
+  return corrected.toLowerCase().replace(/\s+/g, ' ').trim() !== norm.toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+export function hasFlag(flags: string[] | null | undefined, flag: string): boolean {
+  return Boolean(flags && flags.includes(flag))
+}
+
+export function conflictingFieldKeys(item: LineItem): LineKey[] {
+  if (!hasFlag(item.validation_flags, 'correction_conflict')) return []
+  return LINE_KEYS.filter((key) => correctedDiffersFromNorm(item, key))
+}
+
+export function conflictingFields(fields: ExtractedField[]): ExtractedField[] {
+  return fields.filter((field) => hasFlag(field.validation_flags, 'correction_conflict'))
+}
+
+export function findPreviousExtractedValue(
+  history: { entity: string; entity_id: string; action: string; before_value: unknown; timestamp: string }[],
+  entity: 'extracted_field' | 'line_item',
+  entityId: number | string,
+  key?: string,
+): string | null {
+  const action =
+    entity === 'extracted_field'
+      ? 'extraction_correction_conflict'
+      : 'extraction_line_correction_conflict'
+  const events = history.filter(
+    (event) => event.entity === entity && String(event.entity_id) === String(entityId) && event.action === action,
+  )
+  if (!events.length) return null
+  const event = events[events.length - 1]
+  const before = event.before_value as Record<string, unknown> | null
+  if (!before) return null
+  if (entity === 'extracted_field') {
+    const raw = before.raw_value
+    const normalised = before.normalised_value
+    return normalised !== null && normalised !== undefined ? String(normalised) : raw ? String(raw) : null
+  }
+  if (!key) return null
+  const norm = before[`${key}_norm`]
+  const raw = before[`${key}_raw`]
+  return norm !== null && norm !== undefined ? String(norm) : raw ? String(raw) : null
+}
+
+export interface FindingsLink {
+  findingIds: number[]
+}
+
+export function findingLineIds(finding: Finding): Set<number> {
+  const ids = new Set<number>()
+  const refs = finding.line_refs
+  if (!refs || Array.isArray(refs)) return ids
+  for (const key of ['po_line_id', 'grn_line_id', 'invoice_line_id']) {
+    const value = refs[key]
+    if (typeof value === 'number') ids.add(value)
+  }
+  return ids
+}
+
+export function matchLineIds(match: ItemMatch): Set<number> {
+  const ids = new Set<number>()
+  for (const value of [match.po_line_id, match.grn_line_id, match.invoice_line_id]) {
+    if (typeof value === 'number') ids.add(value)
+  }
+  return ids
+}
+
+export function linkedFindings(match: ItemMatch, findings: Finding[]): Finding[] {
+  const ids = matchLineIds(match)
+  if (!ids.size) return []
+  return findings.filter((finding) => {
+    const fids = findingLineIds(finding)
+    for (const id of fids) {
+      if (ids.has(id)) return true
+    }
+    return false
+  })
+}
+
+export function groupResultLabel(match: ItemMatch, findings: Finding[]): string {
+  const linked = linkedFindings(match, findings)
+  if (linked.some((finding) => finding.severity === 'high')) return 'Discrepancy'
+  if (linked.length > 0) return 'Review'
+  if (match.status === 'needs_review') return 'Review'
+  if (match.status === 'unmatched' || !match.po || !match.invoice) return 'Unmatched'
+  return 'Matched'
+}
+
+export interface ResultCounts {
+  matchedLines: number
+  discrepancyFindings: number
+  unmatchedItems: number
+  reviewFindings: number
+}
+
+export function summariseResult(result: ReconciliationResult): ResultCounts {
+  let matchedLines = 0
+  let unmatchedItems = 0
+  for (const match of result.item_matches) {
+    const label = groupResultLabel(match, result.findings)
+    if (label === 'Matched') matchedLines += 1
+    if (label === 'Unmatched') unmatchedItems += 1
+  }
+  return {
+    matchedLines,
+    discrepancyFindings: result.findings.filter((finding) => finding.severity === 'high').length,
+    unmatchedItems,
+    reviewFindings: result.findings.filter((finding) => finding.severity !== 'high').length,
+  }
+}
+
+export function evidenceItems(finding: Finding): EvidenceItem[] {
+  if (!finding.evidence) return []
+  if (Array.isArray(finding.evidence)) return finding.evidence as EvidenceItem[]
+  if (typeof finding.evidence === 'object') return [finding.evidence as EvidenceItem]
+  return []
+}
+
+export function comparedEntries(finding: Finding): [string, unknown][] {
+  const values = finding.compared_values
+  if (!values || Array.isArray(values) || typeof values !== 'object') return []
+  return Object.entries(values as Record<string, unknown>)
+}
+
+export function lineProductLabel(match: ItemMatch): { name: string; sku: string | null } {
+  const source = match.invoice ?? match.po ?? match.grn
+  const description =
+    match.po?.description || source?.description || match.grn?.description || 'Unnamed line item'
+  const sku = match.po?.sku || source?.sku || match.grn?.sku || null
+  return { name: description, sku }
+}
+
+export function extractionHasConflicts(extraction: { fields: ExtractedField[]; line_items: LineItem[] }): boolean {
+  if (conflictingFields(extraction.fields).length > 0) return true
+  return extraction.line_items.some((item) => conflictingFieldKeys(item).length > 0 || hasFlag(item.validation_flags, 'correction_source_missing'))
+}
