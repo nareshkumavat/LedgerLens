@@ -17,6 +17,7 @@ from app.api import documents, findings, health, jobs, overview, reports, transa
 from app.config import Settings
 from app.database import create_db_engine, create_session_factory, init_db
 from app.errors import AppError
+from app.services.jobs import recover_stale_jobs
 from app.services.storage import Storage
 
 
@@ -49,6 +50,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = create_db_engine(settings.database_url)
     init_db(engine)
     session_factory = create_session_factory(engine)
+    # Fail leftover queued/running jobs before the app accepts new requests.
+    # Assumes one backend instance per SQLite database file; a second instance
+    # sharing the same database would treat active jobs as interrupted.
+    recover_stale_jobs(session_factory)
 
     app = FastAPI(
         title=settings.app_name,
