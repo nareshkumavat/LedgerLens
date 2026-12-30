@@ -710,19 +710,10 @@ def document_reconciliation_status(session: Session, doc: Document) -> str | Non
     return transaction.status if transaction is not None else None
 
 
-import threading
+def _get_document_lock(document_id: int):
+    from app.services.locks import document_lock
 
-_DOC_LOCKS_GUARD = threading.Lock()
-_DOC_LOCKS: dict[int, threading.Lock] = {}
-
-
-def _get_document_lock(document_id: int) -> threading.Lock:
-    with _DOC_LOCKS_GUARD:
-        lock = _DOC_LOCKS.get(document_id)
-        if lock is None:
-            lock = threading.Lock()
-            _DOC_LOCKS[document_id] = lock
-        return lock
+    return document_lock(document_id)
 
 
 def delete_document(
@@ -736,34 +727,54 @@ def delete_document(
 ) -> bool:
     """Delete a document and its application-managed data.
 
+    Lock hierarchy (strictly ordered to prevent deadlocks):
+        transaction_lock(txn_id) -> document_lock(doc_id) -> sorted run_locks
+
     Removes the original file, derived page images, cached PDF reports for linked
     reconciliation runs, extraction rows, jobs and earlier audit rows that may hold
     extracted content. Writes one deletion audit event with non-sensitive metadata
-    only. Coordinates with concurrent report generation via per-run locks and
-    records a non-sensitive audit entry if any disk cleanup fails.
+    only. If any post-commit cleanup fails, records a durable
+    `document_cleanup_incomplete` audit row containing opaque identifiers only
+    (`storage_key`, `affected_run_ids`, `failed_artifacts`) so the local
+    maintenance command (`backend/cleanup_pending.py`) can retry safely.
     """
+    from contextlib import ExitStack
+
     from app.models import ReconciliationRun, Transaction
-    from app.services.report import acquire_run_locks, remove_cached_report_for_run
+    from app.services.locks import acquire_run_locks, document_lock, transaction_lock
+    from app.services.report import remove_cached_report_for_run
     from app.services.transactions import missing_document_types
 
-    with _get_document_lock(int(document_id)):
-        doc = session.get(Document, document_id)
-        if doc is None:
-            return False
+    for _attempt in range(3):
+        peek_txn_id = session.scalar(
+            select(Document.transaction_id).where(Document.id == document_id)
+        )
+        with ExitStack() as stack:
+            if peek_txn_id is not None:
+                stack.enter_context(transaction_lock(peek_txn_id))
+            stack.enter_context(document_lock(int(document_id)))
+            doc = session.get(Document, document_id, populate_existing=True)
+            if doc is None:
+                return False
+            if doc.transaction_id != peek_txn_id:
+                # Document was linked/unlinked concurrently before acquiring locks; retry.
+                session.expire(doc)
+                continue
 
-        linked_transaction_id = doc.transaction_id
-        affected_run_ids: list[int] = []
-        if linked_transaction_id is not None:
-            affected_run_ids = list(
-                session.scalars(
-                    select(ReconciliationRun.id).where(
-                        ReconciliationRun.transaction_id == linked_transaction_id
-                    )
-                ).all()
-            )
+            linked_transaction_id = doc.transaction_id
+            affected_run_ids: list[int] = []
+            if linked_transaction_id is not None:
+                # Protected by transaction_lock(linked_transaction_id): no concurrent
+                # reconcile_transaction() can insert a new run outside this set.
+                affected_run_ids = list(
+                    session.scalars(
+                        select(ReconciliationRun.id).where(
+                            ReconciliationRun.transaction_id == linked_transaction_id
+                        )
+                    ).all()
+                )
 
-        # Lock ordering is always: document_lock -> sorted run_locks.
-        with acquire_run_locks(affected_run_ids):
+            stack.enter_context(acquire_run_locks(affected_run_ids))
             storage_key = doc.storage_key
             field_ids = [str(item.id) for item in doc.extracted_fields]
             line_ids = [str(item.id) for item in doc.line_items]
@@ -850,16 +861,23 @@ def delete_document(
                     failures.append(f"cached_report_run_{run_id}")
 
             if failures:
+                # Store opaque identifiers only (never absolute OS paths) for durable retry.
                 record_audit(
                     session,
                     "document",
                     str(document_id),
                     "document_cleanup_incomplete",
-                    after={"failed_artifacts": failures},
+                    after={
+                        "document_id": int(document_id),
+                        "storage_key": storage_key,
+                        "affected_run_ids": affected_run_ids,
+                        "failed_artifacts": failures,
+                    },
                     reason=reason,
                     actor=settings.actor,
                 )
                 session.commit()
                 if cleanup_errors is not None:
                     cleanup_errors.extend(failures)
-    return True
+            return True
+    raise RuntimeError("Document transaction link changed repeatedly during deletion.")

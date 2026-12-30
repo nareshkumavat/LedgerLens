@@ -637,36 +637,11 @@ def _build_pdf(result, run: ReconciliationRun, transaction: Transaction, doc_map
     return buffer.getvalue()
 
 
-_RUN_LOCKS_GUARD = None
-_RUN_LOCKS: dict[int, object] = {}
+from app.services.locks import acquire_run_locks, run_lock  # noqa: E402,F401
 
 
 def _get_run_lock(run_id: int):
-    import threading
-
-    global _RUN_LOCKS_GUARD
-    if _RUN_LOCKS_GUARD is None:
-        _RUN_LOCKS_GUARD = threading.Lock()
-    with _RUN_LOCKS_GUARD:
-        lock = _RUN_LOCKS.get(run_id)
-        if lock is None:
-            lock = threading.Lock()
-            _RUN_LOCKS[run_id] = lock
-        return lock
-
-
-def acquire_run_locks(run_ids: list[int] | set[int] | tuple[int, ...]):
-    """Acquire locks for one or more runs in ascending ID order to avoid deadlocks."""
-    from contextlib import ExitStack, contextmanager
-
-    @contextmanager
-    def _ctx():
-        with ExitStack() as stack:
-            for rid in sorted({int(r) for r in run_ids}):
-                stack.enter_context(_get_run_lock(rid))
-            yield
-
-    return _ctx()
+    return run_lock(run_id)
 
 
 def report_filename(settings: Settings, run_id: int) -> str:
@@ -702,7 +677,7 @@ def generate_report_pdf(
     """Generate the PDF for a saved run, store it locally and write an audit event."""
     from app.services.storage import atomic_write_bytes
 
-    with _get_run_lock(int(run_id)):
+    with run_lock(int(run_id)):
         run = session.get(ReconciliationRun, run_id)
         if run is None:
             raise AppError(404, "reconciliation_run_not_found", "Reconciliation run not found.")

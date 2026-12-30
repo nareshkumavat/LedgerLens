@@ -164,6 +164,11 @@ def _text(key: str, values: dict, amount: str | None) -> str:
             "The {document_role} {document_type} is missing an important value: "
             "{field_name}. Checks that need this value require human review."
         ),
+        "invalid_numeric_field": (
+            "The {document_role} {document_type} contains an invalid numeric value for "
+            "{field_name} ({invalid_value}). Arithmetic checks using this value were skipped "
+            "and require human review."
+        ),
         "document_not_extracted": (
             "The {document_role} document has not been extracted successfully. Process "
             "the document before relying on reconciliation results."

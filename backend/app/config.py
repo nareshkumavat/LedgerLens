@@ -6,6 +6,7 @@ working title) and the required disclaimer are defined in one place only.
 from __future__ import annotations
 
 import os
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,39 @@ DEFAULT_ALLOWED_ORIGINS = (
     "http://[::1]:5173",
 )
 ALLOWED_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
+
+
+def _parse_bounded_int(name: str, raw: str, *, minimum: int, maximum: int) -> int:
+    text = raw.strip()
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer configuration for {name}.") from exc
+    if value < minimum or value > maximum:
+        raise ValueError(f"Configuration {name} must be between {minimum} and {maximum}.")
+    return value
+
+
+def _parse_bounded_float(
+    name: str,
+    raw: str,
+    *,
+    minimum: float,
+    maximum: float,
+    strictly_positive: bool = False,
+) -> float:
+    text = raw.strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid numeric configuration for {name}.") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"Configuration {name} must be a finite number.")
+    if strictly_positive and value <= 0:
+        raise ValueError(f"Configuration {name} must be greater than zero.")
+    if value < minimum or value > maximum:
+        raise ValueError(f"Configuration {name} must be between {minimum} and {maximum}.")
+    return value
 
 
 @dataclass(frozen=True)
@@ -90,7 +124,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        """Build settings from optional environment variables."""
+        """Build settings from optional environment variables with strict validation."""
         data_dir = os.environ.get("LEDGERLENS_DATA_DIR")
         max_bytes = os.environ.get("LEDGERLENS_MAX_UPLOAD_BYTES")
         max_pages = os.environ.get("LEDGERLENS_MAX_PDF_PAGES")
@@ -102,20 +136,36 @@ class Settings:
         kwargs: dict = {}
         if data_dir:
             kwargs["data_dir"] = Path(data_dir)
-        if max_bytes:
-            kwargs["max_upload_bytes"] = int(max_bytes)
-        if max_pages:
-            kwargs["max_pdf_pages"] = int(max_pages)
-        if max_pixels:
-            kwargs["max_image_pixels"] = int(max_pixels)
-        if max_page_points:
-            kwargs["max_pdf_page_points"] = float(max_page_points)
+        if max_bytes is not None:
+            kwargs["max_upload_bytes"] = _parse_bounded_int(
+                "LEDGERLENS_MAX_UPLOAD_BYTES", max_bytes, minimum=1, maximum=100 * 1024 * 1024
+            )
+        if max_pages is not None:
+            kwargs["max_pdf_pages"] = _parse_bounded_int(
+                "LEDGERLENS_MAX_PDF_PAGES", max_pages, minimum=1, maximum=500
+            )
+        if max_pixels is not None:
+            kwargs["max_image_pixels"] = _parse_bounded_int(
+                "LEDGERLENS_MAX_IMAGE_PIXELS", max_pixels, minimum=1, maximum=200_000_000
+            )
+        if max_page_points is not None:
+            kwargs["max_pdf_page_points"] = _parse_bounded_float(
+                "LEDGERLENS_MAX_PDF_PAGE_POINTS",
+                max_page_points,
+                minimum=0.0,
+                maximum=20_000.0,
+                strictly_positive=True,
+            )
         if allowed_origins:
             parsed = tuple(item.strip() for item in allowed_origins.split(",") if item.strip())
             if parsed:
                 kwargs["allowed_origins"] = parsed
-        if fuzzy_threshold:
-            kwargs["fuzzy_threshold"] = float(fuzzy_threshold)
-        if fuzzy_margin:
-            kwargs["fuzzy_margin"] = float(fuzzy_margin)
+        if fuzzy_threshold is not None:
+            kwargs["fuzzy_threshold"] = _parse_bounded_float(
+                "LEDGERLENS_FUZZY_THRESHOLD", fuzzy_threshold, minimum=0.0, maximum=100.0
+            )
+        if fuzzy_margin is not None:
+            kwargs["fuzzy_margin"] = _parse_bounded_float(
+                "LEDGERLENS_FUZZY_MARGIN", fuzzy_margin, minimum=0.0, maximum=100.0
+            )
         return cls(**kwargs)

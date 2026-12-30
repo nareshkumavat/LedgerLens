@@ -795,13 +795,19 @@ def test_delete_document_isolates_cleanup_failure_and_audits_incomplete(
             )
             .one()
         )
-        assert audit.after_value == {"failed_artifacts": ["original_file"]}
+        assert audit.after_value == {
+            "document_id": po_id,
+            "storage_key": storage_key,
+            "affected_run_ids": [run_id],
+            "failed_artifacts": ["original_file"],
+        }
 
 
 def test_concurrent_report_generation_and_delete_leaves_no_stale_cached_pdf(
     client: TestClient, settings: Settings, app, monkeypatch
 ) -> None:
-    from app.services import ingest, report
+    from contextlib import contextmanager
+    from app.services import ingest, locks, report
 
     po_id = upload_and_process(client, 7, "po")
     grn_id = upload_and_process(client, 7, "grn")
@@ -813,15 +819,24 @@ def test_concurrent_report_generation_and_delete_leaves_no_stale_cached_pdf(
     run_id = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()["run_id"]
 
     report_entered = threading.Event()
+    delete_waiting = threading.Event()
     release_report = threading.Event()
     orig_build = report._build_pdf
+    orig_acquire = locks.acquire_run_locks
 
     def slow_build(*args, **kwargs):
         report_entered.set()
         assert release_report.wait(timeout=10)
         return orig_build(*args, **kwargs)
 
+    @contextmanager
+    def instrumented_acquire(run_ids):
+        delete_waiting.set()
+        with orig_acquire(run_ids):
+            yield
+
     monkeypatch.setattr(report, "_build_pdf", slow_build)
+    monkeypatch.setattr(locks, "acquire_run_locks", instrumented_acquire)
 
     errors: list[BaseException] = []
 
@@ -844,11 +859,343 @@ def test_concurrent_report_generation_and_delete_leaves_no_stale_cached_pdf(
     t_report.start()
     assert report_entered.wait(timeout=10)
     t_delete.start()
-    # Give delete thread a moment to block on the per-run lock while report holds it.
+    # Deterministically prove delete reached lock acquisition while report holds the lock.
+    assert delete_waiting.wait(timeout=10)
+    assert t_delete.is_alive()
     release_report.set()
     t_report.join(timeout=10)
     t_delete.join(timeout=10)
+    assert not t_report.is_alive()
+    assert not t_delete.is_alive()
     assert not errors, errors
 
-    # After both finish, the stale cached PDF generated BEFORE deletion MUST NOT survive.
     assert not report_path(settings, run_id).exists()
+    with app.state.session_factory() as sess:
+        assert sess.get(ReconciliationRun, run_id) is not None
+        assert sess.query(Finding).filter_by(run_id=run_id).count() >= 1
+
+
+def test_eager_run_lock_returns_same_instance_under_concurrent_first_access() -> None:
+    from app.services import locks
+
+    target_run_id = 987654321
+    barrier = threading.Barrier(8)
+    results: list[object] = []
+    results_guard = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            obj = locks.run_lock(target_run_id)
+            with results_guard:
+                results.append(obj)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors, errors
+    assert len(results) == 8
+    assert len({id(obj) for obj in results}) == 1
+
+
+def test_reconcile_and_delete_serialized_by_transaction_lock(
+    client: TestClient, settings: Settings, app, monkeypatch
+) -> None:
+    from app.services import ingest, reconcile
+
+    po_id = upload_and_process(client, 7, "po")
+    grn_id = upload_and_process(client, 7, "grn")
+    inv_id = upload_and_process(client, 7, "invoice")
+    tx_id = client.post(
+        "/api/transactions",
+        json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
+    ).json()["id"]
+
+    # Case 1: reconcile holds transaction_lock, creates a new run; delete waits and cleans it.
+    rec_entered = threading.Event()
+    release_rec = threading.Event()
+    orig_run_rules = reconcile.run_rules
+
+    def slow_rules(*args, **kwargs):
+        rec_entered.set()
+        assert release_rec.wait(timeout=10)
+        return orig_run_rules(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile, "run_rules", slow_rules)
+    created_run_ids: list[int] = []
+    errors: list[BaseException] = []
+
+    def run_rec():
+        try:
+            with app.state.session_factory() as sess:
+                run = reconcile.reconcile_transaction(sess, settings, tx_id)
+                created_run_ids.append(run.id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_del():
+        try:
+            with app.state.session_factory() as sess:
+                ingest.delete_document(sess, settings, app.state.storage, po_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_rec = threading.Thread(target=run_rec)
+    t_del = threading.Thread(target=run_del)
+    t_rec.start()
+    assert rec_entered.wait(timeout=10)
+    t_del.start()
+    release_rec.set()
+    t_rec.join(timeout=10)
+    t_del.join(timeout=10)
+    assert not errors, errors
+    assert len(created_run_ids) == 1
+    assert not report_path(settings, created_run_ids[0]).exists()
+    with app.state.session_factory() as sess:
+        assert sess.get(Document, po_id) is None
+        assert sess.get(ReconciliationRun, created_run_ids[0]) is not None
+
+
+def test_process_document_and_delete_serialized_by_document_lock(
+    client: TestClient, settings: Settings, app
+) -> None:
+    from app.services import ingest
+
+    po_id = upload_and_process(client, 1, "po")
+    errors: list[BaseException] = []
+
+    def run_proc():
+        try:
+            with app.state.session_factory() as sess:
+                ingest.process_document(sess, settings, app.state.storage, po_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_del():
+        try:
+            with app.state.session_factory() as sess:
+                ingest.delete_document(sess, settings, app.state.storage, po_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_proc = threading.Thread(target=run_proc)
+    t_del = threading.Thread(target=run_del)
+    t_proc.start()
+    t_del.start()
+    t_proc.join(timeout=10)
+    t_del.join(timeout=10)
+    assert not errors, errors
+    with app.state.session_factory() as sess:
+        assert sess.get(Document, po_id) is None
+
+
+@pytest.mark.parametrize(
+    "doc_key,field_name,bad_value",
+    [
+        ("invoice", "stated_total", "NaN"),
+        ("invoice", "stated_total", "Infinity"),
+        ("po", "taxable_subtotal", "1e9999"),
+        ("grn", "stated_total", "abc"),
+        ("invoice", "other_charges", "NaN"),
+    ],
+)
+def test_legacy_invalid_db_numeric_field_emits_review_finding_never_matched(
+    client: TestClient, app, doc_key: str, field_name: str, bad_value: str
+) -> None:
+    # TXN-0001 is normally Matched with zero findings.
+    ids = {
+        "po": upload_and_process(client, 1, "po"),
+        "grn": upload_and_process(client, 1, "grn"),
+        "invoice": upload_and_process(client, 1, "invoice"),
+    }
+    target_doc_id = ids[doc_key]
+    with app.state.session_factory() as sess:
+        row = (
+            sess.query(ExtractedField)
+            .filter_by(document_id=target_doc_id, field_name=field_name)
+            .first()
+        )
+        if row is None:
+            row = ExtractedField(
+                document_id=target_doc_id,
+                field_name=field_name,
+                raw_value=bad_value,
+                normalised_value=bad_value,
+                method="native",
+            )
+            sess.add(row)
+        else:
+            row.corrected_value = bad_value
+        sess.commit()
+
+    tx = client.post(
+        "/api/transactions",
+        json={
+            "po_document_id": ids["po"],
+            "grn_document_id": ids["grn"],
+            "invoice_document_id": ids["invoice"],
+        },
+    )
+    res = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()
+    assert res["status"] != "Matched", res
+    invalid_findings = [f for f in res["findings"] if f["rule_id"] == "invalid_numeric_field"]
+    assert len(invalid_findings) >= 1, res["findings"]
+    match = next(f for f in invalid_findings if f["compared_values"]["field_name"] == field_name)
+    assert match["compared_values"]["invalid_value"] == bad_value
+    assert match["potentially_affected_amount"] is None
+
+
+def test_cleanup_pending_retries_partial_and_multi_failures_safely(
+    client: TestClient, settings: Settings, app, monkeypatch, tmp_path: Path
+) -> None:
+    from app.services import cleanup, report
+
+    # Create an unrelated document + report that MUST NEVER be touched.
+    keep_po = upload_and_process(client, 1, "po")
+    keep_grn = upload_and_process(client, 1, "grn")
+    keep_inv = upload_and_process(client, 1, "invoice")
+    keep_tx = client.post(
+        "/api/transactions",
+        json={"po_document_id": keep_po, "grn_document_id": keep_grn, "invoice_document_id": keep_inv},
+    ).json()["id"]
+    keep_run = client.post(f"/api/transactions/{keep_tx}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{keep_run}").status_code == 200
+    keep_report = report_path(settings, keep_run)
+    with app.state.session_factory() as sess:
+        keep_key = sess.get(Document, keep_po).storage_key
+    keep_file = app.state.storage.path_for(keep_key)
+
+    # Create target document with original file, cached page, and cached report.
+    po_id = upload_and_process(client, 7, "po")
+    grn_id = upload_and_process(client, 7, "grn")
+    inv_id = upload_and_process(client, 7, "invoice")
+    assert client.get(f"/api/documents/{po_id}/pages/1").status_code == 200
+    tx_id = client.post(
+        "/api/transactions",
+        json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
+    ).json()["id"]
+    run_id = client.post(f"/api/transactions/{tx_id}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_id}").status_code == 200
+    with app.state.session_factory() as sess:
+        storage_key = sess.get(Document, po_id).storage_key
+    orig_file = app.state.storage.path_for(storage_key)
+    pages_dir = app.state.storage.pages_dir_for(storage_key)
+    cached_rep = report_path(settings, run_id)
+
+    # Simulate ALL THREE cleanups failing on delete.
+    orig_del = app.state.storage.delete
+    orig_pages_del = app.state.storage.delete_derived_pages
+    orig_rep_del = report.remove_cached_report_for_run
+
+    monkeypatch.setattr(app.state.storage, "delete", lambda _k: (_ for _ in ()).throw(PermissionError("locked")))
+    monkeypatch.setattr(
+        app.state.storage, "delete_derived_pages", lambda _k: (_ for _ in ()).throw(PermissionError("locked"))
+    )
+    monkeypatch.setattr(
+        report, "remove_cached_report_for_run", lambda _s, _r: (_ for _ in ()).throw(PermissionError("locked"))
+    )
+
+    res = client.delete(f"/api/documents/{po_id}?confirm=true")
+    assert res.status_code == 500
+    assert res.json()["error"]["code"] == "cleanup_incomplete"
+    assert orig_file.is_file()
+    assert pages_dir.is_dir()
+    assert cached_rep.is_file()
+
+    # First retry: unlock original_file & derived_pages, keep cached_report locked -> partial progress.
+    monkeypatch.setattr(app.state.storage, "delete", orig_del)
+    monkeypatch.setattr(app.state.storage, "delete_derived_pages", orig_pages_del)
+    monkeypatch.setattr(
+        cleanup, "remove_cached_report_for_run", lambda _s, _r: (_ for _ in ()).throw(PermissionError("locked"))
+    )
+    with app.state.session_factory() as sess:
+        s1 = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+    assert s1 == {"checked": 1, "completed": 0, "still_pending": 1, "invalid_records": 0}
+    assert not orig_file.exists()
+    assert not pages_dir.exists()
+    assert cached_rep.is_file()
+
+    # Second retry: unlock cached report -> completed!
+    monkeypatch.setattr(report, "remove_cached_report_for_run", orig_rep_del)
+    monkeypatch.setattr(cleanup, "remove_cached_report_for_run", orig_rep_del)
+    with app.state.session_factory() as sess:
+        s2 = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+    assert s2 == {"checked": 1, "completed": 1, "still_pending": 0, "invalid_records": 0}
+    assert not cached_rep.exists()
+
+    # Third retry (idempotent no-op).
+    with app.state.session_factory() as sess:
+        s3 = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+    assert s3 == {"checked": 0, "completed": 0, "still_pending": 0, "invalid_records": 0}
+
+    # Tampered cleanup record with traversal key and unrelated run ID must be rejected safely.
+    outside_secret = tmp_path / "outside_keep.txt"
+    outside_secret.write_text("keep", encoding="utf-8")
+    with app.state.session_factory() as sess:
+        sess.add(
+            AuditLog(
+                entity="document",
+                entity_id="999999",
+                action="document_cleanup_incomplete",
+                after_value={
+                    "document_id": 999999,
+                    "storage_key": "../outside_keep.txt",
+                    "affected_run_ids": [],
+                    "failed_artifacts": ["original_file", f"cached_report_run_{keep_run}"],
+                },
+            )
+        )
+        sess.commit()
+        s_bad = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+    assert s_bad["invalid_records"] == 1
+    assert s_bad["still_pending"] == 1
+    assert outside_secret.is_file()
+    assert keep_file.is_file()
+    assert keep_report.is_file()
+
+
+@pytest.mark.parametrize(
+    "env_name,bad_value",
+    [
+        ("LEDGERLENS_MAX_IMAGE_PIXELS", "-1"),
+        ("LEDGERLENS_MAX_IMAGE_PIXELS", "0"),
+        ("LEDGERLENS_MAX_IMAGE_PIXELS", "abc"),
+        ("LEDGERLENS_MAX_IMAGE_PIXELS", "999999999999"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "nan"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "inf"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "-inf"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "0"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "-10"),
+        ("LEDGERLENS_MAX_PDF_PAGE_POINTS", "1e9"),
+    ],
+)
+def test_settings_from_env_rejects_invalid_resource_limits(
+    monkeypatch, env_name: str, bad_value: str
+) -> None:
+    monkeypatch.setenv(env_name, bad_value)
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+
+def test_settings_from_env_defaults_and_valid_custom_values(monkeypatch) -> None:
+    for var in (
+        "LEDGERLENS_MAX_IMAGE_PIXELS",
+        "LEDGERLENS_MAX_PDF_PAGE_POINTS",
+        "LEDGERLENS_MAX_UPLOAD_BYTES",
+        "LEDGERLENS_MAX_PDF_PAGES",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    defaults = Settings.from_env()
+    assert defaults.max_image_pixels == 40_000_000
+    assert defaults.max_pdf_page_points == 2500.0
+
+    monkeypatch.setenv("LEDGERLENS_MAX_IMAGE_PIXELS", "12000000")
+    monkeypatch.setenv("LEDGERLENS_MAX_PDF_PAGE_POINTS", "1800.5")
+    custom = Settings.from_env()
+    assert custom.max_image_pixels == 12_000_000
+    assert custom.max_pdf_page_points == 1800.5

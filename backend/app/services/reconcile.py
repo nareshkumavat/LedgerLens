@@ -238,6 +238,17 @@ def reconcile_transaction(
     transaction_id: int,
 ) -> ReconciliationRun:
     """Run one reconciliation and store a new, independently identifiable run."""
+    from app.services.locks import transaction_lock
+
+    with transaction_lock(int(transaction_id)):
+        return _reconcile_transaction_locked(session, settings, transaction_id)
+
+
+def _reconcile_transaction_locked(
+    session: Session,
+    settings: Settings,
+    transaction_id: int,
+) -> ReconciliationRun:
     transaction = session.get(Transaction, transaction_id)
     if transaction is None:
         raise AppError(404, "transaction_not_found", "Transaction not found.")

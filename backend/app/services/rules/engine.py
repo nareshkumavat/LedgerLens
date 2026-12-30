@@ -87,6 +87,29 @@ def _usable_field(doc: DocData, name: str) -> str | None:
     return str(item.value).strip()
 
 
+NUMERIC_HEADER_FIELDS = (
+    "taxable_subtotal",
+    "cgst",
+    "sgst",
+    "igst",
+    "stated_total",
+    "other_charges",
+    "discounts",
+)
+
+
+def _invalid_numeric_field_value(doc: DocData, name: str) -> str | None:
+    """Return raw text when a numeric header field is non-empty yet unparseable."""
+    value = _usable_field(doc, name)
+    if value is None:
+        return None
+    try:
+        parse_decimal(value, name)
+        return None
+    except ValueError:
+        return value
+
+
 def _field_decimal(doc: DocData, name: str) -> Decimal | None:
     value = _usable_field(doc, name)
     if value is None:
@@ -970,6 +993,34 @@ def run_rules(
             )
         )
 
+    # --- Legacy / unparseable numeric header fields ---------------------------
+    for role in ROLES:
+        doc = docs[role]
+        if not doc.present or not doc.extracted:
+            continue
+        for field_name in NUMERIC_HEADER_FIELDS:
+            invalid_val = _invalid_numeric_field_value(doc, field_name)
+            if invalid_val is None:
+                continue
+            findings.append(
+                RuleFinding(
+                    category="missing_information",
+                    rule_id="invalid_numeric_field",
+                    wording_key="invalid_numeric_field",
+                    severity="medium",
+                    status_effect="Needs review",
+                    line_refs={"document_ids": _document_ids(doc)},
+                    compared_values={
+                        "document_role": role,
+                        "document_type": role,
+                        "field_name": field_name,
+                        "invalid_value": invalid_val,
+                    },
+                    potentially_affected_amount=None,
+                    evidence=_field_evidence(doc, (field_name,)),
+                )
+            )
+
     # --- Document-level totals arithmetic -------------------------------------
     if monetary:
         for role in ROLES:
@@ -989,6 +1040,11 @@ def run_rules(
                     break
                 tax_total += value
             if tax_invalid:
+                continue
+            if (
+                _invalid_numeric_field_value(doc, "other_charges") is not None
+                or _invalid_numeric_field_value(doc, "discounts") is not None
+            ):
                 continue
             other_charges = _field_decimal(doc, "other_charges") or ZERO
             discounts = _field_decimal(doc, "discounts") or ZERO
