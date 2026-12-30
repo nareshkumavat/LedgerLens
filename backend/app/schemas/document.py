@@ -27,6 +27,7 @@ class DocumentOut(BaseModel):
     extraction_status: str
     needs_ocr: bool
     extractor_version: str | None
+    extraction_method: str | None = None
     error_message: str | None
     transaction_id: int | None
     created_at: datetime
@@ -52,6 +53,7 @@ class DocumentOut(BaseModel):
             extraction_status=doc.extraction_status,
             needs_ocr=doc.needs_ocr,
             extractor_version=doc.extractor_version,
+            extraction_method=doc.extraction_method,
             error_message=doc.error_message,
             transaction_id=doc.transaction_id,
             created_at=doc.created_at,

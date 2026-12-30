@@ -19,6 +19,7 @@ import {
 import type { DocumentOut, DocumentType } from '../lib/types'
 import {
   DOCUMENT_TYPE_LABELS,
+  EXTRACTION_METHOD_LABELS,
   formatBytes,
   labelFor,
 } from '../lib/labels'
@@ -239,19 +240,16 @@ export function DocumentsPage() {
   const processing = focusDoc ? activeJobs[focusDoc.id] !== undefined : false
   const canRetry = Boolean(
     focusDoc &&
-      focusDoc.processing_status === 'failed' &&
-      focusDoc.extraction_status !== 'requires_ocr' &&
-      !focusDoc.needs_ocr,
+      (focusDoc.processing_status === 'failed' || focusDoc.extraction_status === 'requires_ocr'),
   )
   const canStart = Boolean(
     focusDoc &&
       !processing &&
       !isBusy(focusDoc) &&
-      focusDoc.extraction_status !== 'requires_ocr' &&
-      !(focusDoc.processing_status === 'failed' && requiresOcrMessage(focusDoc)) &&
       (focusDoc.processing_status === 'uploaded' ||
-        (focusDoc.processing_status === 'failed' && !requiresOcrMessage(focusDoc)) ||
-        focusDoc.extraction_status === 'not_started'),
+        focusDoc.processing_status === 'failed' ||
+        focusDoc.extraction_status === 'not_started' ||
+        focusDoc.extraction_status === 'requires_ocr'),
   )
 
   return (
@@ -316,7 +314,7 @@ export function DocumentsPage() {
               </Alert>
             )}
             <p className="mt-3 text-xs text-slate-600">
-              After upload, processing starts automatically. Scanned PDFs and images need OCR, which is not included in this version.
+              After upload, processing starts automatically. Scanned PDFs and images use optional local offline OCR when .venv-ocr is installed.
             </p>
           </CardContent>
         </Card>
@@ -395,9 +393,15 @@ export function DocumentsPage() {
                           </td>
                           <td className="whitespace-nowrap px-2.5">
                             <ExtractionStatusBadge status={doc.extraction_status} />
-                            {requiresOcrMessage(doc) && (
-                              <p className="mt-1 text-xs text-amber-800">OCR not included</p>
-                            )}
+                            {doc.extraction_status === 'requires_ocr' ? (
+                              <p className="mt-1 text-xs text-amber-800">OCR required</p>
+                            ) : requiresOcrMessage(doc) ? (
+                              <p className="mt-1 text-xs text-rose-700">No readable text</p>
+                            ) : doc.extraction_method === 'ocr' || doc.extraction_method === 'mixed' ? (
+                              <p className="mt-1 text-xs text-indigo-700">
+                                {labelFor(EXTRACTION_METHOD_LABELS, doc.extraction_method)}
+                              </p>
+                            ) : null}
                           </td>
                           <td className="px-2.5 tabular-nums">{doc.page_count ?? '—'}</td>
                           <td className="whitespace-nowrap px-2.5">
@@ -432,9 +436,10 @@ export function DocumentsPage() {
                               )}
                               {!jobActive &&
                                 (doc.processing_status === 'uploaded' ||
-                                  (doc.processing_status === 'failed' && doc.extraction_status !== 'requires_ocr' && !doc.needs_ocr)) && (
+                                  doc.processing_status === 'failed' ||
+                                  doc.extraction_status === 'requires_ocr') && (
                                   <Button size="sm" variant="outline" className="px-2.5" onClick={() => void startProcessing(doc.id)}>
-                                    {doc.processing_status === 'failed' ? 'Retry' : 'Process'}
+                                    {doc.processing_status === 'failed' || doc.extraction_status === 'requires_ocr' ? 'Retry' : 'Process'}
                                   </Button>
                                 )}
                               <Button
@@ -515,8 +520,13 @@ export function DocumentsPage() {
                   </div>
                   <div>
                     <dt className="field-label">Extraction status</dt>
-                    <dd className="mt-1">
+                    <dd className="mt-1 flex flex-wrap items-center gap-1.5">
                       <ExtractionStatusBadge status={focusDoc.extraction_status} />
+                      {focusDoc.extraction_method && (
+                        <Badge tone={focusDoc.extraction_method === 'native' ? 'slate' : 'indigo'}>
+                          {labelFor(EXTRACTION_METHOD_LABELS, focusDoc.extraction_method)}
+                        </Badge>
+                      )}
                     </dd>
                   </div>
                   <div>
@@ -538,9 +548,16 @@ export function DocumentsPage() {
                 )}
 
                 {requiresOcrMessage(focusDoc) && (
-                  <Alert variant="warning" title="OCR is not included in this version">
-                    Native text extraction is not available for this file. LedgerLens does not include OCR yet, so scanned
-                    PDFs and image files cannot be extracted automatically. The file is stored, but no values were extracted.
+                  <Alert
+                    variant="warning"
+                    title={
+                      focusDoc.extraction_status === 'requires_ocr'
+                        ? 'Offline OCR is required for this file'
+                        : 'Offline OCR could not extract readable text'
+                    }
+                  >
+                    {focusDoc.error_message ||
+                      'This file does not contain enough embedded text. Set up the local offline OCR environment (.venv-ocr) to extract text on your computer, then retry processing.'}
                   </Alert>
                 )}
 

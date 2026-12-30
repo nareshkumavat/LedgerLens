@@ -245,7 +245,8 @@ def test_process_api_returns_job_and_extraction(client, settings):
         assert "uploads" not in text
 
 
-def test_missing_native_text_pdf_is_marked_requires_ocr(client, blank_pdf_bytes):
+def test_missing_native_text_pdf_is_marked_requires_ocr(client_factory, blank_pdf_bytes):
+    client, _settings, _app = client_factory(ocr_enabled=False)
     upload = client.post(
         "/api/documents/upload",
         files={"file": ("blank.pdf", blank_pdf_bytes, "application/pdf")},
@@ -265,7 +266,7 @@ def test_missing_native_text_pdf_is_marked_requires_ocr(client, blank_pdf_bytes)
     assert doc["processing_status"] == "failed"
     assert doc["extraction_status"] == "requires_ocr"
     assert doc["needs_ocr"] is True
-    assert "OCR or manual handling" in doc["error_message"]
+    assert "OCR" in doc["error_message"]
 
     extraction = client.get(f"/api/documents/{doc_id}/extraction").json()
     assert extraction["extraction_status"] == "requires_ocr"
@@ -275,7 +276,8 @@ def test_missing_native_text_pdf_is_marked_requires_ocr(client, blank_pdf_bytes)
     assert extraction["error_message"]
 
 
-def test_image_processing_requires_ocr(client, png_bytes):
+def test_image_processing_requires_ocr(client_factory, png_bytes):
+    client, _settings, _app = client_factory(ocr_enabled=False)
     doc_id = client.post(
         "/api/documents/upload",
         files={"file": ("scan.png", png_bytes, "image/png")},

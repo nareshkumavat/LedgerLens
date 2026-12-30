@@ -29,6 +29,7 @@ import type {
 } from '../lib/types'
 import {
   DOCUMENT_TYPE_LABELS,
+  EXTRACTION_METHOD_LABELS,
   FIELD_LABELS,
   KEY_DOCUMENT_FIELDS,
   LINE_FIELD_LABELS,
@@ -579,8 +580,12 @@ export function ExtractionReviewPage() {
   }
 
   const busyProcessing = reprocessing || ['validating', 'extracting'].includes(extraction.processing_status)
-  const ocrBlocked = extraction.needs_ocr || extraction.extraction_status === 'requires_ocr'
+  const ocrUnavailable = extraction.extraction_status === 'requires_ocr'
+  const ocrUsed = extraction.extraction_method === 'ocr' || extraction.extraction_method === 'mixed'
   const notProcessed = extraction.extraction_status === 'not_started'
+  const extractionMethodLabel = extraction.extraction_method
+    ? labelFor(EXTRACTION_METHOD_LABELS, extraction.extraction_method)
+    : null
 
   return (
     <div>
@@ -600,6 +605,9 @@ export function ExtractionReviewPage() {
           <>
             <ProcessingStatusBadge status={doc.processing_status} />
             <ExtractionStatusBadge status={doc.extraction_status} />
+            {extractionMethodLabel && (
+              <Badge tone={ocrUsed ? 'indigo' : 'slate'}>{extractionMethodLabel}</Badge>
+            )}
             <a
               href={`/api/documents/${doc.id}/file`}
               target="_blank"
@@ -609,36 +617,40 @@ export function ExtractionReviewPage() {
               <FileText className="h-4 w-4" />
               Original file
             </a>
-            {!ocrBlocked && (
-              <Button variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
-                {busyProcessing ? <Spinner /> : <RefreshCw className="h-4 w-4" />}
-                {busyProcessing ? 'Reprocessing…' : 'Reprocess document'}
-              </Button>
-            )}
+            <Button variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
+              {busyProcessing ? <Spinner /> : <RefreshCw className="h-4 w-4" />}
+              {busyProcessing ? 'Processing…' : ocrUnavailable ? 'Retry with OCR' : 'Reprocess document'}
+            </Button>
           </>
         }
       />
 
       <div className="space-y-5">
-        {ocrBlocked && (
-          <Alert variant="warning" title="OCR is not included in this version">
-            Native text extraction is not available for this file. LedgerLens does not include OCR yet, so scanned PDFs and
-            image files cannot be extracted automatically. No extracted values are shown.
+        {ocrUnavailable && (
+          <Alert
+            variant="warning"
+            title="Offline OCR is required for this file"
+            actions={
+              <Button size="sm" variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
+                Retry processing
+              </Button>
+            }
+          >
+            {extraction.error_message ||
+              'This document does not contain enough embedded text. Set up the local offline OCR environment (.venv-ocr) to extract text on your computer, then retry processing.'}
           </Alert>
         )}
-        {!ocrBlocked && extraction.processing_status === 'failed' && (
+        {!ocrUnavailable && extraction.processing_status === 'failed' && (
           <Alert variant="danger" title="Processing failed">
             {extraction.error_message || 'The document could not be extracted.'}
-            {!ocrBlocked && (
-              <div className="mt-2">
-                <Button size="sm" variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
-                  Retry processing
-                </Button>
-              </div>
-            )}
+            <div className="mt-2">
+              <Button size="sm" variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
+                Retry processing
+              </Button>
+            </div>
           </Alert>
         )}
-        {notProcessed && !ocrBlocked && (
+        {notProcessed && !ocrUnavailable && (
           <Alert
             variant="info"
             title="This document has not been processed yet"
@@ -660,8 +672,10 @@ export function ExtractionReviewPage() {
           <Alert variant="info" title="How to review extracted data">
             Correct any value that the extractor read incorrectly, then use <span className="font-medium">Save changes</span>.
             Original extracted values, normalised values and your corrections stay separate, and each change is recorded in
-            the audit history. Native extraction does not produce a statistical confidence score; review flags mark
-            missing or unusual values instead.
+            the audit history.{' '}
+            {ocrUsed
+              ? 'This document used local offline OCR. Any OCR recognition score shown is an engine text-reading score, not a guarantee of business-value accuracy—please verify values against the original file.'
+              : 'Native extraction does not produce a statistical confidence score; review flags mark missing or unusual values instead.'}
           </Alert>
         )}
         {extraction.extraction_warnings && extraction.extraction_warnings.length > 0 && (
@@ -1041,6 +1055,14 @@ export function ExtractionReviewPage() {
                                   {item.needs_review && !(item.validation_flags && item.validation_flags.length > 0) && (
                                     <Badge tone="amber">Needs review</Badge>
                                   )}
+                                  {item.method === 'ocr' && item.confidence !== null && (
+                                    <p
+                                      className="text-[11px] text-slate-600"
+                                      title="Engine text-recognition score, not a business-value accuracy probability."
+                                    >
+                                      OCR score: {Math.round(item.confidence * 100)}%
+                                    </p>
+                                  )}
                                   {item.corrected_by && (
                                     <p className="text-[11px] text-slate-500">Corrected by {item.corrected_by}</p>
                                   )}
@@ -1136,7 +1158,7 @@ export function ExtractionReviewPage() {
             </Card>
           </>
         ) : (
-          !ocrBlocked &&
+          !ocrUnavailable &&
           !notProcessed && (
             <Card>
               <CardContent className="py-8 text-center text-sm text-slate-600">
@@ -1286,6 +1308,14 @@ function FieldEditor({
         onChange={(event) => onChange(event.target.value)}
       />
       <ExtractedNote raw={field.raw_value} norm={field.normalised_value} />
+      {field.method === 'ocr' && field.confidence !== null && (
+        <p
+          className="mt-0.5 text-[11px] text-slate-600"
+          title="Engine text-recognition score, not a business-value accuracy probability."
+        >
+          Offline OCR score: {Math.round(field.confidence * 100)}% (text recognition score)
+        </p>
+      )}
       {field.corrected_value !== null && (
         <p className="mt-0.5 text-[11px] text-indigo-700">
           Saved correction: {field.corrected_value}

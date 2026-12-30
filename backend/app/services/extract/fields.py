@@ -101,6 +101,25 @@ class ExtractedFieldData:
     bbox: list[float]
     source_text: str
     validation_flags: list[str] = field(default_factory=list)
+    method: str = "native"
+    confidence: float | None = None
+
+
+def _squash_key(text: str) -> str:
+    return "".join(str(text).lower().split()).rstrip(".")
+
+
+_SUPPLIER_SQUASHED = {_squash_key(label) for label in SUPPLIER_LABELS}
+_BUYER_SQUASHED = {_squash_key(label) for label in BUYER_LABELS}
+_LABEL_MAPS_SQUASHED: dict[str, dict[str, str]] = {
+    doc_type: {_squash_key(k): v for k, v in mapping.items()}
+    for doc_type, mapping in LABEL_MAPS.items()
+}
+
+
+def _combine_confidence(*values: float | None) -> float | None:
+    present = [v for v in values if v is not None]
+    return round(min(present), 4) if present else None
 
 
 def _norm_label(text: str) -> str:
@@ -141,19 +160,44 @@ def _frag(page: int, x0: float, y0: float, x1: float, y1: float, text: str) -> T
     return TextFragment(page=page, text=text, x0=x0, y0=y0, x1=x1, y1=y1)
 
 
-def _party_fields(fragments: list[TextFragment], page_no: int, fields: dict) -> None:
+def _lookup_label_field(label: str, doc_type: str, field_map: dict[str, str], *, is_ocr: bool) -> str | None:
+    hit = field_map.get(label)
+    if hit is not None:
+        return hit
+    if not is_ocr:
+        return None
+    squashed = _squash_key(label)
+    ocr_map = _LABEL_MAPS_SQUASHED.get(doc_type, {})
+    hit = ocr_map.get(squashed)
+    if hit is not None:
+        return hit
+    # Common single-character OCR confusion: "received0n" -> "receivedon".
+    if squashed == "received0n":
+        return ocr_map.get("receivedon")
+    return None
+
+
+def _party_fields(
+    fragments: list[TextFragment],
+    page_no: int,
+    fields: dict,
+    *,
+    method: str = "native",
+) -> None:
+    is_ocr = method == "ocr"
+    x_tol = 10.0 if is_ocr else 5.0
     for label in fragments:
         norm = _norm_full(label.text)
-        if norm in SUPPLIER_LABELS:
+        if norm in SUPPLIER_LABELS or (is_ocr and _squash_key(norm) in _SUPPLIER_SQUASHED):
             role = "supplier"
-        elif norm in BUYER_LABELS:
+        elif norm in BUYER_LABELS or (is_ocr and _squash_key(norm) in _BUYER_SQUASHED):
             role = "buyer"
         else:
             continue
         followers = [
             f
             for f in fragments
-            if abs(f.x0 - label.x0) <= 5.0
+            if abs(f.x0 - label.x0) <= x_tol
             and label.y0 + 1.0 < f.y0 < label.y0 + 90.0
         ]
         followers.sort(key=lambda f: (f.y0, f.x0))
@@ -169,6 +213,8 @@ def _party_fields(fragments: list[TextFragment], page_no: int, fields: dict) -> 
                 page=page_no,
                 bbox=name_frag.bbox,
                 source_text=name_frag.text,
+                method=method,
+                confidence=name_frag.confidence if is_ocr else None,
             ),
         )
         for follower in followers[1:]:
@@ -191,6 +237,8 @@ def _party_fields(fragments: list[TextFragment], page_no: int, fields: dict) -> 
                         bbox=follower.bbox,
                         source_text=follower.text,
                         validation_flags=flags,
+                        method=method,
+                        confidence=follower.confidence if is_ocr else None,
                     ),
                 )
             elif key == "state" and role == "buyer":
@@ -205,11 +253,21 @@ def _party_fields(fragments: list[TextFragment], page_no: int, fields: dict) -> 
                         bbox=follower.bbox,
                         source_text=follower.text,
                         validation_flags=flags,
+                        method=method,
+                        confidence=follower.confidence if is_ocr else None,
                     ),
                 )
 
 
-def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) -> None:
+def _totals_fields(
+    fragments: list[TextFragment],
+    page_no: int,
+    fields: dict,
+    *,
+    method: str = "native",
+) -> None:
+    is_ocr = method == "ocr"
+    y_tol = 7.0 if is_ocr else 2.5
     totals_labels = {
         "taxable_subtotal": "taxable_subtotal",
         "cgst": "cgst",
@@ -219,8 +277,9 @@ def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) ->
     }
     for label_frag in fragments:
         norm = _norm_full(label_frag.text)
+        squashed = norm.replace(" ", "") if is_ocr else ""
         field_name = None
-        if norm.startswith("taxable subtotal"):
+        if norm.startswith("taxable subtotal") or (is_ocr and squashed.startswith("taxablesubtotal")):
             field_name = totals_labels["taxable_subtotal"]
         elif norm.startswith("cgst"):
             field_name = totals_labels["cgst"]
@@ -236,7 +295,7 @@ def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) ->
         for candidate in fragments:
             if candidate is label_frag:
                 continue
-            if abs(candidate.y0 - label_frag.y0) > 2.5:
+            if abs(candidate.y0 - label_frag.y0) > y_tol:
                 continue
             if candidate.x0 < label_frag.x1 - 2.0:
                 continue
@@ -254,11 +313,14 @@ def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) ->
                     bbox=label_frag.bbox,
                     source_text=label_frag.text,
                     validation_flags=["missing_value"],
+                    method=method,
+                    confidence=label_frag.confidence if is_ocr else None,
                 )
                 continue
             value_text = inline.group(1)
             bbox = label_frag.bbox
             source_text = label_frag.text
+            confidence = label_frag.confidence if is_ocr else None
         else:
             value_text = value_frag.text.strip()
             bbox = [
@@ -268,6 +330,7 @@ def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) ->
                 round(max(label_frag.y1, value_frag.y1), 2),
             ]
             source_text = f"{label_frag.text} {value_frag.text}"
+            confidence = _combine_confidence(label_frag.confidence, value_frag.confidence) if is_ocr else None
         norm_value, flags = _normalise(field_name, value_text)
         fields[field_name] = ExtractedFieldData(
             field_name=field_name,
@@ -277,13 +340,17 @@ def _totals_fields(fragments: list[TextFragment], page_no: int, fields: dict) ->
             bbox=bbox,
             source_text=source_text,
             validation_flags=flags,
+            method=method,
+            confidence=confidence,
         )
 
 
 def extract_header_fields(page: PageText, doc_type: str) -> list[ExtractedFieldData]:
-    """Extract header and totals fields from the first page of a document."""
+    """Extract header and totals fields from one page of a document."""
     fragments = fragments_from_page(page)
     page_no = page.number
+    method = page.method
+    is_ocr = method == "ocr"
     field_map = LABEL_MAPS.get(doc_type, {})
     found: dict[str, ExtractedFieldData] = {}
 
@@ -294,10 +361,10 @@ def extract_header_fields(page: PageText, doc_type: str) -> list[ExtractedFieldD
             continue
         label = _norm_label(match.group("label"))
         value = match.group("value").strip()
-        if not value or label not in field_map:
+        if not value:
             continue
-        field_name = field_map[label]
-        if field_name in found:
+        field_name = _lookup_label_field(label, doc_type, field_map, is_ocr=is_ocr)
+        if field_name is None or field_name in found:
             continue
         norm_value, flags = _normalise(field_name, value)
         found[field_name] = ExtractedFieldData(
@@ -308,18 +375,20 @@ def extract_header_fields(page: PageText, doc_type: str) -> list[ExtractedFieldD
             bbox=frag.bbox,
             source_text=frag.text,
             validation_flags=flags,
+            method=method,
+            confidence=frag.confidence if is_ocr else None,
         )
 
     # 2. Party blocks (supplier and buyer names, GSTINs, buyer state).
     party: dict[str, ExtractedFieldData] = {}
-    _party_fields(fragments, page_no, party)
+    _party_fields(fragments, page_no, party, method=method)
     for key, item in party.items():
         if key == "place_of_supply" and doc_type != SUPPLIER_TAX_INVOICE:
             continue
         found.setdefault(key, item)
 
     # 3. Totals box.
-    _totals_fields(fragments, page_no, found)
+    _totals_fields(fragments, page_no, found, method=method)
 
     # 4. Currency fallback: "Currency: INR" text, else an "(INR)" token.
     if "currency" not in found:
@@ -334,6 +403,8 @@ def extract_header_fields(page: PageText, doc_type: str) -> list[ExtractedFieldD
                     page=page_no,
                     bbox=frag.bbox,
                     source_text=frag.text,
+                    method=method,
+                    confidence=frag.confidence if is_ocr else None,
                 )
                 break
     if "currency" not in found:
@@ -347,6 +418,8 @@ def extract_header_fields(page: PageText, doc_type: str) -> list[ExtractedFieldD
                     bbox=frag.bbox,
                     source_text=frag.text,
                     validation_flags=["currency_from_currency_marker"],
+                    method=method,
+                    confidence=frag.confidence if is_ocr else None,
                 )
                 break
 

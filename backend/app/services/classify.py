@@ -76,20 +76,31 @@ def classify_text(text: str) -> ClassificationResult:
     normalised = _normalise(text)
     if not normalised:
         return ClassificationResult(UNKNOWN, "keyword", [], {})
-    scores: dict[str, int] = {}
-    matched: dict[str, list[str]] = {}
-    for doc_type, rules in _RULES.items():
-        score = 0
-        hits = []
-        for keyword, weight in rules:
-            if keyword in normalised:
-                score += weight
-                hits.append(keyword)
-        scores[doc_type] = score
-        matched[doc_type] = hits
+
+    def _score(haystack: str, squash: bool) -> tuple[dict[str, int], dict[str, list[str]]]:
+        scores: dict[str, int] = {}
+        matched: dict[str, list[str]] = {}
+        for doc_type, rules in _RULES.items():
+            score = 0
+            hits = []
+            for keyword, weight in rules:
+                needle = keyword.replace(" ", "") if squash else keyword
+                if needle in haystack:
+                    score += weight
+                    hits.append(keyword)
+            scores[doc_type] = score
+            matched[doc_type] = hits
+        return scores, matched
+
+    scores, matched = _score(normalised, squash=False)
     best_score = max(scores.values())
     if best_score <= 0:
-        return ClassificationResult(UNKNOWN, "keyword", [], scores)
+        # OCR engines sometimes omit word spaces (e.g. "TAXINVOICE", "PONo.").
+        squashed = normalised.replace(" ", "")
+        scores, matched = _score(squashed, squash=True)
+        best_score = max(scores.values())
+        if best_score <= 0:
+            return ClassificationResult(UNKNOWN, "keyword", [], scores)
     winners = [doc_type for doc_type, score in scores.items() if score == best_score]
     if len(winners) != 1:
         return ClassificationResult(UNKNOWN, "keyword", [], scores)

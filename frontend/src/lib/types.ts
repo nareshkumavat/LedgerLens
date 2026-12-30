@@ -35,6 +35,7 @@ export interface DocumentOut {
   extraction_status: string
   needs_ocr: boolean
   extractor_version: string | null
+  extraction_method?: string | null
   error_message: string | null
   transaction_id: number | null
   created_at: string

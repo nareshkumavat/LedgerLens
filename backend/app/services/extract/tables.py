@@ -140,13 +140,14 @@ class LayoutMatch:
     header_y0: float
     x0: float
     columns: list[TableColumn]
+    header_y0_max: float | None = None
 
 
-def detect_layout(fragments: list[TextFragment]) -> LayoutMatch | None:
+def detect_layout(fragments: list[TextFragment], *, y_tolerance: float = 2.5) -> LayoutMatch | None:
     """Find a known table header row and return its layout description."""
     groups: list[list[TextFragment]] = []
     for frag in sorted(fragments, key=lambda f: (f.y0, f.x0)):
-        if groups and abs(frag.y0 - groups[-1][0].y0) <= 2.5:
+        if groups and abs(frag.y0 - groups[-1][0].y0) <= y_tolerance:
             groups[-1].append(frag)
         else:
             groups.append([frag])
@@ -165,6 +166,7 @@ def detect_layout(fragments: list[TextFragment]) -> LayoutMatch | None:
                 template=template,
                 doc_key=doc_key,
                 header_y0=min(f.y0 for f in group),
+                header_y0_max=max(f.y0 for f in group),
                 x0=TABLE_LEFT[template],
                 columns=list(cols),
             )
@@ -179,25 +181,38 @@ class ExtractedRow:
     raw: dict[str, str | None] = field(default_factory=dict)
     norm: dict[str, str | None] = field(default_factory=dict)
     validation_flags: list[str] = field(default_factory=list)
+    method: str = "native"
+    confidence: float | None = None
 
 
-def _cluster_rows(words, header_y0: float, x0: float) -> list[list]:
+def _cluster_rows(
+    words,
+    header_y0: float,
+    x0: float,
+    *,
+    y_tolerance: float = 3.0,
+    is_ocr: bool = False,
+    header_y0_max: float | None = None,
+) -> list[list]:
     """Pick row clusters directly below the header, stopping at the totals box."""
+    # On skewed OCR scans the header row tilts slightly across the page; use
+    # the lowest header cell y0 as the cutoff so header words never become row 0.
+    cutoff_y = (header_y0_max if (is_ocr and header_y0_max is not None) else header_y0) + 4.0
     table_words = []
     for word in words:
-        if word.x1 < 30.0 or (word.x1 - word.x0) > 150.0:
+        if not is_ocr and (word.x1 < 30.0 or (word.x1 - word.x0) > 150.0):
             continue
         center = (word.x0 + word.x1) / 2.0
         if center < x0 - 1.0 or center > x0 + TABLE_WIDTH + 1.0:
             continue
-        if word.y0 <= header_y0 + 4.0:
+        if word.y0 <= cutoff_y:
             continue
         table_words.append(word)
     table_words.sort(key=lambda w: (w.y0, w.x0))
 
     clusters: list[list] = []
     for word in table_words:
-        if clusters and abs(word.y0 - clusters[-1][0].y0) <= 3.0:
+        if clusters and abs(word.y0 - clusters[-1][0].y0) <= y_tolerance:
             clusters[-1].append(word)
         else:
             clusters.append([word])
@@ -252,7 +267,15 @@ def extract_table_rows(
 
     start_index keeps row numbering continuous across pages of one document.
     """
-    row_clusters = _cluster_rows(page.words, match.header_y0, match.x0)
+    is_ocr = page.method == "ocr"
+    row_clusters = _cluster_rows(
+        page.words,
+        match.header_y0,
+        match.x0,
+        y_tolerance=6.5 if is_ocr else 3.0,
+        is_ocr=is_ocr,
+        header_y0_max=match.header_y0_max,
+    )
 
     boundaries: list[tuple[float, float]] = []
     cursor = match.x0
@@ -287,6 +310,8 @@ def extract_table_rows(
             round(max(w.x1 for w in cluster), 2),
             round(max(w.y1 for w in cluster), 2),
         ]
+        scores = [w.confidence for w in cluster if getattr(w, "confidence", None) is not None]
+        confidence = round(min(scores), 4) if (is_ocr and scores) else None
         extracted.append(
             ExtractedRow(
                 row_index=row_index,
@@ -295,6 +320,8 @@ def extract_table_rows(
                 raw=raw,
                 norm=norm,
                 validation_flags=flags,
+                method=page.method,
+                confidence=confidence,
             )
         )
     return extracted

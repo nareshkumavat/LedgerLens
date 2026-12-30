@@ -164,7 +164,7 @@ Both sets have been verified end-to-end against the real backend API and ReportL
 
 - **How is money calculated?** Python `Decimal` only (rounded half up to paise) stored as decimal strings in SQLite—never binary floats or SQLite `REAL`.
 - **Does it use an LLM?** No. Extraction uses PyMuPDF layout/text coordinates; line matching uses SKU/text normalization + RapidFuzz; reconciliation uses deterministic pure functions (`ruleset v1`).
-- **What about scanned PDFs / images?** They are validated and stored safely, then marked `requires_ocr`. Backend OCR integration is intentionally deferred rather than shipping an unverified scanner pipeline.
+- **What about scanned PDFs / images?** If the optional local `.venv-ocr` environment (`rapidocr-onnxruntime==1.4.4`, Apache-2.0) is installed, LedgerLens routes PNG/JPEG uploads and low-text PDF pages through an isolated CPU-only offline OCR subprocess (~4.3 s/page median on synthetic scans; zero cloud calls). Without `.venv-ocr`, files are stored safely and marked `requires_ocr`.
 - **How are concurrent operations handled?** SQLite enforces one active job per document via a partial unique index (`uq_jobs_active_target_type`), startup fails leftover interrupted jobs, and in-process lock ordering (`transaction_lock → document_lock → sorted run_locks`) serializes reconciliation, report caching, and document deletion.
 - **What happens if a document is deleted?** Confirmed deletion removes the file, cached page PNGs, extracted rows, jobs, content-bearing audit rows for that document, and cached reports for linked runs while preserving historical run records.
 
@@ -176,6 +176,7 @@ Both sets have been verified end-to-end against the real backend API and ReportL
 |---|---|
 | Port `8000` already in use | Run `.\scripts\start-demo.ps1 -Port 8080` and open `http://127.0.0.1:8080`. |
 | Missing `frontend/dist/index.html` | Run `cd frontend; npm ci; npm run build; cd ..`, then restart `.\scripts\start-demo.ps1`. |
+| Scanned PDF or image shows `Requires OCR` | Install the optional offline OCR environment: `python -m venv .venv-ocr; .venv-ocr\Scripts\python.exe -m pip install rapidocr-onnxruntime==1.4.4`, then click **Retry**. |
 | Browser shows connection error after server stop | Restart `.\scripts\start-demo.ps1` and refresh the page (no service worker is used). |
 | Wrong file uploaded or messy state | Delete the extra document via the UI (`Remove` + confirm), or stop the server (`Ctrl+C`), run `.\scripts\reset-demo.ps1 -ConfirmDemoReset`, and restart. |
 | Leftover pending disk cleanup error | Run `.venv-backend\Scripts\python.exe backend\cleanup_pending.py` (with `$env:LEDGERLENS_DATA_DIR = "$PWD\demo_data"`). |

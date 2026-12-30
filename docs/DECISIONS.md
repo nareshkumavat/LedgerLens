@@ -157,16 +157,24 @@ Notes:
 - Mean engine scores are RapidOCR's own recognition scores on synthetic clean-ish renders. They are not an accuracy guarantee and are not stored as extraction confidence unless the OCR engine really supplies them.
 - The test used light rotation and JPEG compression only. It did not test blur, heavy noise, folds, stamps, handwriting or real scanner output.
 
-### 3.4 Recommendation (pending owner approval, UNRESOLVED)
+### 3.4 Phase 3.2 integration decision (CONFIRMED, 30 December 2026)
 
-1. **Keep P0 exactly as planned:** digital PDFs with native text extraction. OCR must not delay P0.
-2. **If scanned-document support is kept for P1**, use **RapidOCR** (`rapidocr_onnxruntime` 1.4.4) in a separate optional `.venv-ocr` environment. It works on this CPU, needs no admin install, ships its models in the package, costs about 310 MB, and processed these synthetic pages in a median of about 6.1 s per page.
-3. Do **not** add Tesseract or PaddleOCR for the expo build. Tesseract needs a system-wide installer and was not tested; PaddleOCR was not tested and is not justified on 8 GB RAM for a bonus feature.
-4. Design the OCR path to use token boxes (not spaces) to rebuild lines and fields. Flag OCR-derived fields for validation and review, and store the engine score only where the engine provides it.
-5. **If time is short or the offline test fails, drop scanned-document support from the expo MVP** and present digital PDFs only. The OCR measurements on 5 synthetic pages do not justify risking P0.
-6. Before any OCR claim is shown at the expo: repeat the probe with Wi-Fi disabled, and label results as measurements on 5 synthetic scanned pages.
+1. **Engine selected:** **RapidOCR** (`rapidocr-onnxruntime==1.4.4`, **Apache-2.0**, CPU-only `onnxruntime==1.32.0`, 15.44 MB bundled PP-OCRv4 ONNX models). Tesseract is not installed on Windows (requires a system-wide binary installer with admin rights); PaddleOCR requires the full PaddlePaddle framework and is not justified on an 8 GB RAM laptop.
+2. **Isolation architecture:** Implemented as an isolated local subprocess adapter ([`backend/app/services/extract/ocr.py`](../backend/app/services/extract/ocr.py) + standalone [`backend/app/services/extract/ocr_worker.py`](../backend/app/services/extract/ocr_worker.py)) running inside the optional separate `.venv-ocr` environment (~298.5 MB on disk).
+   - Native PDF text extraction always runs first; pure native PDFs never invoke OCR.
+   - Mixed PDFs preserve native pages verbatim and run OCR only on low-text pages (`< 20` non-whitespace chars), storing `extraction_method = "mixed"`.
+   - PNG/JPEG uploads run OCR in a virtual A4-width space (~595 pt) for layout extraction, then scale stored evidence bboxes back to exact original image pixels (with JPEG EXIF orientation handling).
+   - Peak worker memory is reclaimed by the OS on subprocess exit; `tempfile.TemporaryDirectory` guarantees temp-file cleanup.
+3. **Re-measured benchmark on this machine (synthetic 150 DPI, 0.6° skew, JPEG q70/q80):**
+   - `tools/ocr_probe.py` (5 pages): init `0.265 s`, pages `5.887 / 3.966 / 4.394 / 4.254 / 3.640 s`, **median `4.254 s/page`**, mean `4.428 s/page`, **92/92** exact key-value checks (ignoring whitespace).
+   - Cold-start vs warm page (single worker): init `0.258 s`, page 1 `6.607 s`, page 2 `3.672 s`, peak process-tree RSS **`498.6 MB`**.
+   - Rotation checks (`txn_0001_invoice`): `rot90` (`7.898 s`, 63 items, mean score `0.9539`), `rot180` (`8.500 s`, 64 items, mean score `0.9725`), `skew25` (`7.291 s`, 64 items, mean score `0.9757`) — all detected `TAX` + `INV`.
+   - No download step or external network access occurred; all models are bundled inside `rapidocr_onnxruntime`.
+4. **Confidence and review policy:** Genuine RapidOCR scores are stored per field and line item (`method = "ocr"`). Native extraction stays `confidence = NULL`. Items scoring below `ocr_low_confidence_threshold` (default `0.85`) or missing valid bboxes are flagged (`low_ocr_confidence` / `ocr_evidence_unmapped`) and marked `needs_review = True`. OCR recognition scores are never presented as business-value accuracy probabilities.
+5. **Failure semantics:** Missing `.venv-ocr` or `LEDGERLENS_OCR_ENABLED=false` returns `extraction_status = "requires_ocr"`. Worker timeouts, crashes, or blank OCR results (0 readable chars) return `extraction_status = "failed"` with `needs_ocr = True` and non-technical messages (no paths or tracebacks) — never silent empty success.
+6. **Limitation:** Results are measured on synthetic scanned pages only, not real-world scans with blur, stamps, folds, or handwriting.
 
-Raw probe files were written to a temporary folder outside the repository and were not committed. Re-run `tools/ocr_probe.py` to reproduce the numbers.
+Raw probe files were written to a temporary folder outside the repository and were not committed. Re-run `tools/ocr_probe.py` to reproduce the probe numbers.
 
 ---
 

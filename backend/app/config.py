@@ -24,6 +24,10 @@ DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_MAX_PDF_PAGES = 20
 DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP cap against decompression bombs
 DEFAULT_MAX_PDF_PAGE_POINTS = 2500.0  # ~88 cm max side length; prevents huge pixmaps
+DEFAULT_OCR_ENABLED = True
+DEFAULT_OCR_DPI = 150
+DEFAULT_OCR_TIMEOUT_SECONDS = 120
+DEFAULT_OCR_LOW_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_ALLOWED_ORIGINS = (
     "http://127.0.0.1:8000",
@@ -34,6 +38,15 @@ DEFAULT_ALLOWED_ORIGINS = (
     "http://[::1]:5173",
 )
 ALLOWED_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
+
+
+def _parse_bool(name: str, raw: str) -> bool:
+    text = raw.strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean configuration for {name}.")
 
 
 def _parse_bounded_int(name: str, raw: str, *, minimum: int, maximum: int) -> int:
@@ -87,6 +100,12 @@ class Settings:
     # Opt-in exclusively for in-process Starlette TestClient suites.
     allow_test_client: bool = False
     extractor_version: str = "native-pdf-v1"
+    # Offline OCR (isolated local subprocess using .venv-ocr / RapidOCR).
+    ocr_enabled: bool = DEFAULT_OCR_ENABLED
+    ocr_python: Path | None = None
+    ocr_dpi: int = DEFAULT_OCR_DPI
+    ocr_timeout_seconds: int = DEFAULT_OCR_TIMEOUT_SECONDS
+    ocr_low_confidence_threshold: float = DEFAULT_OCR_LOW_CONFIDENCE_THRESHOLD
     ruleset_version: str = "v1"
     # Description similarity threshold (0-100) and ambiguity margin in points.
     # Threshold 80 is justified in docs/DECISIONS.md section 5 using training data.
@@ -133,6 +152,11 @@ class Settings:
         allowed_origins = os.environ.get("LEDGERLENS_ALLOWED_ORIGINS")
         fuzzy_threshold = os.environ.get("LEDGERLENS_FUZZY_THRESHOLD")
         fuzzy_margin = os.environ.get("LEDGERLENS_FUZZY_MARGIN")
+        ocr_enabled = os.environ.get("LEDGERLENS_OCR_ENABLED")
+        ocr_python = os.environ.get("LEDGERLENS_OCR_PYTHON")
+        ocr_dpi = os.environ.get("LEDGERLENS_OCR_DPI")
+        ocr_timeout = os.environ.get("LEDGERLENS_OCR_TIMEOUT_SECONDS")
+        ocr_low_conf = os.environ.get("LEDGERLENS_OCR_LOW_CONFIDENCE_THRESHOLD")
         kwargs: dict = {}
         if data_dir:
             kwargs["data_dir"] = Path(data_dir)
@@ -167,5 +191,24 @@ class Settings:
         if fuzzy_margin is not None:
             kwargs["fuzzy_margin"] = _parse_bounded_float(
                 "LEDGERLENS_FUZZY_MARGIN", fuzzy_margin, minimum=0.0, maximum=100.0
+            )
+        if ocr_enabled is not None:
+            kwargs["ocr_enabled"] = _parse_bool("LEDGERLENS_OCR_ENABLED", ocr_enabled)
+        if ocr_python is not None and ocr_python.strip():
+            kwargs["ocr_python"] = Path(ocr_python.strip())
+        if ocr_dpi is not None:
+            kwargs["ocr_dpi"] = _parse_bounded_int(
+                "LEDGERLENS_OCR_DPI", ocr_dpi, minimum=72, maximum=300
+            )
+        if ocr_timeout is not None:
+            kwargs["ocr_timeout_seconds"] = _parse_bounded_int(
+                "LEDGERLENS_OCR_TIMEOUT_SECONDS", ocr_timeout, minimum=5, maximum=600
+            )
+        if ocr_low_conf is not None:
+            kwargs["ocr_low_confidence_threshold"] = _parse_bounded_float(
+                "LEDGERLENS_OCR_LOW_CONFIDENCE_THRESHOLD",
+                ocr_low_conf,
+                minimum=0.0,
+                maximum=1.0,
             )
         return cls(**kwargs)

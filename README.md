@@ -42,8 +42,9 @@ Only functionality present and verified in the current repository is listed belo
 - **Document upload and validation:** Accepts `.pdf`, `.png`, `.jpg`, and `.jpeg` with file-signature checks, structural checks, size limits (10 MiB default), page limits (20 pages default), image pixel caps (40 MP default), and opaque random storage filenames.
 - **Keyword document classification:** Predicts `purchase_order`, `goods_received_note`, `supplier_tax_invoice`, or `unknown` with recorded keyword evidence; users can manually override the type without overwriting the original prediction.
 - **Native PDF extraction with provenance:** Extracts header fields and line items from selectable-text PDFs (including multi-page PDFs whose continuation pages repeat a known table header), storing raw and normalized values separately along with page number and bounding box (`[x0, y0, x1, y1]`). Native extraction always records `confidence = null` rather than inventing scores.
+- **Optional offline OCR for scanned PDFs and images:** When a separate local `.venv-ocr` environment with `rapidocr-onnxruntime` (Apache-2.0, CPU-only PP-OCRv4 ONNX models) is installed, LedgerLens routes PNG/JPEG uploads and low-text PDF pages (`< 20` non-whitespace native characters) to an isolated local OCR worker subprocess. Native text PDFs never invoke OCR; mixed PDFs preserve native pages verbatim and OCR only scanned pages (`extraction_method = "mixed"`). Genuine RapidOCR recognition scores are preserved per field/line, and items below the threshold (default `0.85`) or without mapped boxes are flagged for human review. Peak worker memory is reclaimed by the OS when each job finishes.
 - **Extraction review and correction conflicts:** Side-by-side editing for header fields and line items. Reprocessing preserves user corrections, flags unresolved conflicts (`correction_conflict` with exact `conflicting_field_keys`), and lets reviewers resolve conflicts explicitly.
-- **Source evidence viewer:** Renders PDF pages locally as PNGs via PyMuPDF with page navigation, zoom/fit-width controls, original PDF download/access, and bounding-box highlight overlays linked to extracted fields and line items.
+- **Source evidence viewer:** Renders PDF pages locally as PNGs via PyMuPDF with page navigation, zoom/fit-width controls, original PDF download/access, and bounding-box highlight overlays linked to extracted fields and line items (PDF points for PDFs, image pixels for PNG/JPEG).
 - **Three-way transaction association:** Groups one PO, one GRN, and one supplier invoice into a transaction, with PO-reference-based suggestions for unlinked GRNs and invoices.
 - **Line matching and deterministic ruleset (`v1`):**
   - One-to-one matching in order: exact normalized SKU → exact normalized description → RapidFuzz `token_ratio` (default threshold `80.0`, ambiguity margin `5.0`) → manual review.
@@ -68,6 +69,7 @@ FastAPI backend (backend/run_local.py, single process)
   - Outer pure ASGI LocalSecurityMiddleware (loopback, Host, Origin, headers)
   - FastAPI BackgroundTasks for document processing
   - PyMuPDF native PDF extraction + PNG evidence rendering
+  - Optional isolated .venv-ocr subprocess (RapidOCR / ONNX Runtime, CPU-only)
   - RapidFuzz line matching + deterministic ruleset v1 (Python Decimal)
   - ReportLab PDF report generation
         |
@@ -100,10 +102,11 @@ There are no cloud APIs, no external LLM calls, no CDN assets, no browser storag
 
 ## 5. Known Limitations
 
-- **No integrated backend OCR engine:** Scanned PDFs, PDFs with fewer than 20 non-whitespace native characters, and PNG/JPEG uploads are accepted and stored, then marked `requires_ocr` during processing.
+- **Optional separate OCR environment:** Offline OCR is **not** bundled inside `.venv-backend`. To process scanned PDFs or PNG/JPEG uploads automatically, install the optional `.venv-ocr` environment (~299 MB on disk). Without `.venv-ocr` (or with `LEDGERLENS_OCR_ENABLED=false`), scanned PDFs and image uploads are accepted, stored safely, and marked `requires_ocr`.
+- **OCR limits and scores:** RapidOCR works best on clean printed English scans and may omit word spaces on dense layouts. RapidOCR recognition scores reflect text-reading scores only—not business-value accuracy guarantees—so flagged values require human verification. Handwritten, heavily blurred, stamped, or skewed scans may fail or require manual correction.
 - **Single-user, single-process deployment:** No authentication. Startup job recovery and in-process lock registries assume **one backend process per SQLite database file**.
 - **Currency, language, and date scope:** INR only (non-INR documents are flagged and downgraded to `Needs review`); English only; synthetic document parsing expects Indian `DD-MM-YYYY` dates.
-- **Template limitations:** Native table extraction supports the project's three synthetic layout families (A, B, and C). Arbitrary external invoice templates may yield partial header fields and a `line_items_not_found` warning. Multi-page extraction requires continuation pages to repeat a recognized table header.
+- **Template limitations:** Native and OCR table extraction supports the project's three synthetic layout families (A, B, and C). Arbitrary external invoice templates may yield partial header fields and a `line_items_not_found` warning. Multi-page extraction requires continuation pages to repeat a recognized table header.
 - **No unit conversion engine:** Unit comparison uses exact normalized equality; different units (e.g., `NOS` vs `BOX`) produce `incompatible_units` (`Needs review`).
 - **Offline reload behavior:** Assets and API routes work offline while the local backend is running. Because there is no service worker, reloading the browser after stopping the server will fail to connect.
 - **SQLite journaling:** Uses default `journal_mode=delete` rather than WAL mode.
@@ -117,6 +120,7 @@ There are no cloud APIs, no external LLM calls, no CDN assets, no browser storag
 | Backend runtime | Python 3.11, FastAPI `0.169.1`, Uvicorn `0.58.0`, Pydantic `2.14.4` |
 | Database | SQLite, SQLAlchemy `2.1.10` (`PRAGMA foreign_keys=ON`) |
 | Document & rules | PyMuPDF `2.3`, RapidFuzz `4.0.1`, ReportLab `5.2.0`, Python `Decimal` |
+| Optional offline OCR | Separate `.venv-ocr`: `rapidocr-onnxruntime` `1.4.4` (Apache-2.0), CPU-only `onnxruntime` `1.32.0`, bundled PP-OCRv4 ONNX models (~15.4 MB) |
 | Backend testing | Pytest `9.2.0`, httpx `0.29.0` |
 | Frontend | React `18.3.1`, TypeScript `5.7.2`, Vite `7.3.8`, `@vitejs/plugin-react` `4.7.0`, PostCSS `8.5.35`, Tailwind CSS `3.4.16`, Radix Dialog `1.1.4`, Lucide icons `0.468.0`, React Router `7.18.8` |
 | Frontend testing | Vitest `4.1.12`, Testing Library, jsdom `31.3.0`, `@types/node` `22.20.8` |
@@ -156,6 +160,25 @@ npm ci
 npm run build
 cd ..
 ```
+
+### Optional Offline OCR Setup (`.venv-ocr`)
+
+Only needed if you want to extract text automatically from scanned PDFs or PNG/JPEG uploads. Everything runs locally on CPU with no API keys or cloud uploads:
+
+```powershell
+python -m venv .venv-ocr
+.venv-ocr\Scripts\python.exe -m pip install rapidocr-onnxruntime==1.4.4
+```
+
+LedgerLens auto-detects `.venv-ocr\Scripts\python.exe` at runtime. Optional environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LEDGERLENS_OCR_ENABLED` | `true` | Set to `false` to disable offline OCR (scanned/image files become `requires_ocr`). |
+| `LEDGERLENS_OCR_PYTHON` | auto-detected `.venv-ocr` | Custom path to a Python executable with `rapidocr-onnxruntime` installed. |
+| `LEDGERLENS_OCR_DPI` | `150` | PDF render DPI for scanned pages (`72`–`300`). |
+| `LEDGERLENS_OCR_TIMEOUT_SECONDS` | `120` | Per-document OCR subprocess timeout (`5`–`600`). |
+| `LEDGERLENS_OCR_LOW_CONFIDENCE_THRESHOLD` | `0.85` | Items scoring below this receive the `low_ocr_confidence` review flag (`0.0`–`1.0`). |
 
 ### Generate Synthetic Demo Samples (Required on a Fresh Clone for the Exhibition Demo)
 

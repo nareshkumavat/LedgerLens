@@ -16,7 +16,19 @@ from app.models import AuditLog, Document, ExtractedField, Job, LineItem
 from app.services.audit import record_audit
 from app.services.classify import classify_text
 from app.services.extract.fields import ExtractedFieldData, extract_header_fields
-from app.services.extract.native_pdf import PageText, extract_native_pdf
+from app.services.extract.native_pdf import (
+    MIN_USABLE_TEXT_CHARS,
+    PageText,
+    extract_native_pdf,
+)
+from app.services.extract.ocr import (
+    OcrError,
+    OcrUnavailableError,
+    format_extractor_version,
+    run_ocr_for_image,
+    run_ocr_for_pdf_pages,
+    scale_bbox,
+)
 from app.services.extract.tables import (
     DOC_KEY_TO_TYPE,
     ExtractedRow,
@@ -67,7 +79,11 @@ def extract_structured(pages: list[PageText], doc_type: str) -> StructuredExtrac
     from app.services.extract.native_pdf import fragments_from_page
 
     page_fragments = [(page, fragments_from_page(page)) for page in pages]
-    layouts = [detect_layout(fragments) for _page, fragments in page_fragments]
+    page_by_number = {page.number: page for page in pages}
+    layouts = [
+        detect_layout(fragments, y_tolerance=7.0 if page.method == "ocr" else 2.5)
+        for page, fragments in page_fragments
+    ]
     main_layout = next((layout for layout in layouts if layout is not None), None)
     warnings: list[str] = []
     effective_type = doc_type
@@ -108,6 +124,23 @@ def extract_structured(pages: list[PageText], doc_type: str) -> StructuredExtrac
         if main_doc_key is not None and layout.doc_key != main_doc_key:
             continue
         line_items.extend(extract_table_rows(page, layout, start_index=len(line_items)))
+
+    # Map virtual image extraction coordinates back to exact original image pixels.
+    for item in fields:
+        src_page = page_by_number.get(item.page)
+        if src_page is not None and (src_page.coord_scale_x != 1.0 or src_page.coord_scale_y != 1.0):
+            scaled = scale_bbox(item.bbox, src_page.coord_scale_x, src_page.coord_scale_y)
+            if scaled is not None:
+                item.bbox = scaled
+    for row in line_items:
+        src_page = page_by_number.get(row.page)
+        if src_page is not None and (src_page.coord_scale_x != 1.0 or src_page.coord_scale_y != 1.0):
+            scaled = scale_bbox(row.bbox, src_page.coord_scale_x, src_page.coord_scale_y)
+            if scaled is not None:
+                row.bbox = scaled
+
+    if any(p.has_unmapped_ocr for p in pages):
+        warnings.append("ocr_evidence_unmapped")
 
     if not fields:
         warnings.append("no_recognized_fields")
@@ -353,46 +386,133 @@ def _process_document_locked(
         session.commit()
         return {"ok": False, "error": doc.error_message}
 
-    if doc.media_type != "application/pdf":
-        # OCR is not part of Phase 2A. Do not pretend the image was extracted.
-        doc.needs_ocr = True
-        doc.extraction_method = None
-        _fail_document(
-            doc,
-            "requires_ocr",
-            "Image documents require OCR, which is not enabled in this phase.",
-        )
-        session.commit()
-        return {"ok": False, "error": doc.error_message, "requires_ocr": True}
-
     doc.status = "extracting"
     doc.updated_at = utcnow()
     session.commit()
 
-    try:
-        native = extract_native_pdf(data)
-    except Exception:
-        _fail_document(doc, "failed", "The PDF could not be processed.")
-        session.commit()
-        return {"ok": False, "error": doc.error_message}
+    pages: list[PageText]
+    extraction_method: str
+    extractor_version: str
 
-    doc.page_count = len(native.pages)
-    doc.raw_text = native.full_text
-    doc.extraction_method = "native"
-    doc.extractor_version = settings.extractor_version
-    doc.updated_at = utcnow()
+    if doc.media_type != "application/pdf":
+        try:
+            ocr_page, ocr_result = run_ocr_for_image(data, doc.media_type, settings)
+        except OcrUnavailableError as exc:
+            doc.needs_ocr = True
+            doc.extraction_method = None
+            _fail_document(doc, "requires_ocr", str(exc))
+            session.commit()
+            return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+        except OcrError as exc:
+            doc.needs_ocr = True
+            doc.extraction_method = "ocr"
+            _fail_document(doc, "failed", str(exc))
+            session.commit()
+            return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+        except Exception:
+            doc.needs_ocr = True
+            doc.extraction_method = "ocr"
+            _fail_document(doc, "failed", "The image could not be processed with offline OCR.")
+            session.commit()
+            return {"ok": False, "error": doc.error_message, "requires_ocr": True}
 
-    if not native.usable:
-        doc.needs_ocr = True
-        _fail_document(
-            doc,
-            "requires_ocr",
-            "No usable native text found. This document requires OCR or manual handling.",
+        doc.page_count = 1
+        doc.raw_text = ocr_page.text
+        extraction_method = "ocr"
+        extractor_version = format_extractor_version(
+            settings.extractor_version, ocr_result.engine, ocr_result.version, mixed=False
         )
-        session.commit()
-        return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+        doc.extraction_method = extraction_method
+        doc.extractor_version = extractor_version
+        doc.updated_at = utcnow()
 
-    first_page_text = native.pages[0].text if native.pages else ""
+        if len("".join(ocr_page.text.split())) < MIN_USABLE_TEXT_CHARS:
+            doc.needs_ocr = True
+            _fail_document(
+                doc,
+                "failed",
+                "No readable text was found by offline OCR. Check the image quality or handle this document manually.",
+            )
+            session.commit()
+            return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+        pages = [ocr_page]
+    else:
+        try:
+            native = extract_native_pdf(data)
+        except Exception:
+            _fail_document(doc, "failed", "The PDF could not be processed.")
+            session.commit()
+            return {"ok": False, "error": doc.error_message}
+
+        doc.page_count = len(native.pages)
+        ocr_page_numbers = [
+            page.number
+            for page in native.pages
+            if len("".join(page.text.split())) < MIN_USABLE_TEXT_CHARS
+        ]
+
+        if not ocr_page_numbers:
+            pages = native.pages
+            extraction_method = "native"
+            extractor_version = settings.extractor_version
+            doc.raw_text = native.full_text
+            doc.extraction_method = extraction_method
+            doc.extractor_version = extractor_version
+            doc.updated_at = utcnow()
+        else:
+            try:
+                ocr_pages_map, ocr_result = run_ocr_for_pdf_pages(
+                    data, ocr_page_numbers, settings
+                )
+            except OcrUnavailableError as exc:
+                doc.raw_text = native.full_text
+                doc.needs_ocr = True
+                doc.extraction_method = "native" if len(ocr_page_numbers) < len(native.pages) else None
+                doc.extractor_version = settings.extractor_version
+                _fail_document(doc, "requires_ocr", str(exc))
+                session.commit()
+                return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+            except OcrError as exc:
+                doc.raw_text = native.full_text
+                doc.needs_ocr = True
+                doc.extraction_method = "mixed" if len(ocr_page_numbers) < len(native.pages) else "ocr"
+                _fail_document(doc, "failed", str(exc))
+                session.commit()
+                return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+            except Exception:
+                doc.raw_text = native.full_text
+                doc.needs_ocr = True
+                doc.extraction_method = "mixed" if len(ocr_page_numbers) < len(native.pages) else "ocr"
+                _fail_document(doc, "failed", "Offline OCR failed while processing this PDF.")
+                session.commit()
+                return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+
+            pages = [ocr_pages_map.get(page.number, page) for page in native.pages]
+            is_mixed = len(ocr_page_numbers) < len(native.pages)
+            extraction_method = "mixed" if is_mixed else "ocr"
+            extractor_version = format_extractor_version(
+                settings.extractor_version,
+                ocr_result.engine,
+                ocr_result.version,
+                mixed=is_mixed,
+            )
+            doc.raw_text = "\f".join(page.text for page in pages)
+            doc.extraction_method = extraction_method
+            doc.extractor_version = extractor_version
+            doc.updated_at = utcnow()
+
+            total_chars = sum(len("".join(page.text.split())) for page in pages)
+            if total_chars < MIN_USABLE_TEXT_CHARS:
+                doc.needs_ocr = True
+                _fail_document(
+                    doc,
+                    "failed",
+                    "No readable text was found by offline OCR. Check the scan quality or handle this document manually.",
+                )
+                session.commit()
+                return {"ok": False, "error": doc.error_message, "requires_ocr": True}
+
+    first_page_text = pages[0].text if pages else ""
     if doc.doc_type_source != "user" and doc.document_type == "unknown":
         result = classify_text(first_page_text)
         doc.predicted_document_type = result.document_type
@@ -400,7 +520,7 @@ def _process_document_locked(
         doc.classification_method = result.method
         doc.classification_evidence = result.evidence
 
-    structured = extract_structured(native.pages, doc.document_type)
+    structured = extract_structured(pages, doc.document_type)
     if (
         doc.doc_type_source != "user"
         and doc.document_type == "unknown"
@@ -408,6 +528,36 @@ def _process_document_locked(
     ):
         doc.document_type = structured.effective_doc_type
         doc.predicted_document_type = structured.effective_doc_type
+
+    low_conf_threshold = settings.ocr_low_confidence_threshold
+    any_low_ocr = False
+    any_unmapped_ocr = "ocr_evidence_unmapped" in structured.warnings
+    for item in structured.fields:
+        if item.method != "ocr":
+            continue
+        if item.confidence is not None and item.confidence < low_conf_threshold:
+            if "low_ocr_confidence" not in item.validation_flags:
+                item.validation_flags.append("low_ocr_confidence")
+            any_low_ocr = True
+        if not item.bbox or len(item.bbox) != 4:
+            if "ocr_evidence_unmapped" not in item.validation_flags:
+                item.validation_flags.append("ocr_evidence_unmapped")
+            any_unmapped_ocr = True
+    for row_item in structured.line_items:
+        if row_item.method != "ocr":
+            continue
+        if row_item.confidence is not None and row_item.confidence < low_conf_threshold:
+            if "low_ocr_confidence" not in row_item.validation_flags:
+                row_item.validation_flags.append("low_ocr_confidence")
+            any_low_ocr = True
+        if not row_item.bbox or len(row_item.bbox) != 4:
+            if "ocr_evidence_unmapped" not in row_item.validation_flags:
+                row_item.validation_flags.append("ocr_evidence_unmapped")
+            any_unmapped_ocr = True
+    if any_low_ocr and "ocr_low_confidence" not in structured.warnings:
+        structured.warnings.append("ocr_low_confidence")
+    if any_unmapped_ocr and "ocr_evidence_unmapped" not in structured.warnings:
+        structured.warnings.append("ocr_evidence_unmapped")
 
     # Reprocessing rebuilds raw and normalised extraction values from the stored
     # file, but never deletes a user correction or its audit history. If new
@@ -460,8 +610,8 @@ def _process_document_locked(
                     page=item.page,
                     bbox=item.bbox,
                     source_text=item.source_text,
-                    method="native",
-                    confidence=None,
+                    method=item.method,
+                    confidence=item.confidence,
                     validation_flags=item.validation_flags or None,
                     needs_review=bool(item.validation_flags),
                 )
@@ -493,8 +643,8 @@ def _process_document_locked(
         row.page = item.page
         row.bbox = item.bbox
         row.source_text = item.source_text
-        row.method = "native"
-        row.confidence = None
+        row.method = item.method
+        row.confidence = item.confidence
         row.validation_flags = flags or None
         row.needs_review = bool(flags)
         if conflict and not old_conflict:
@@ -609,8 +759,8 @@ def _process_document_locked(
         old_row.row_index = new_row.row_index
         old_row.page = new_row.page
         old_row.bbox = new_row.bbox
-        old_row.method = "native"
-        old_row.confidence = None
+        old_row.method = new_row.method
+        old_row.confidence = new_row.confidence
         for key in RAW_LINE_KEYS:
             setattr(old_row, f"{key}_raw", new_row.raw.get(key))
             setattr(old_row, f"{key}_norm", new_row.norm.get(key))
@@ -659,8 +809,8 @@ def _process_document_locked(
             "row_index": row.row_index,
             "page": row.page,
             "bbox": row.bbox,
-            "method": "native",
-            "confidence": None,
+            "method": row.method,
+            "confidence": row.confidence,
             "validation_flags": row.validation_flags or None,
             "needs_review": bool(row.validation_flags),
         }
@@ -685,8 +835,8 @@ def _process_document_locked(
         str(doc.id),
         "extraction_completed",
         after={
-            "extractor_version": settings.extractor_version,
-            "extraction_method": "native",
+            "extractor_version": extractor_version,
+            "extraction_method": extraction_method,
             "extracted_fields": len(structured.fields),
             "line_items": len(structured.line_items),
             "template": structured.template,

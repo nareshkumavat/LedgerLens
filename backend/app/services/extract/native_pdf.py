@@ -25,6 +25,7 @@ class Word:
     block_no: int
     line_no: int
     word_no: int
+    confidence: float | None = None
 
 
 @dataclass
@@ -34,6 +35,10 @@ class PageText:
     height: float
     text: str
     words: list[Word] = field(default_factory=list)
+    method: str = "native"
+    coord_scale_x: float = 1.0
+    coord_scale_y: float = 1.0
+    has_unmapped_ocr: bool = False
 
 
 @dataclass
@@ -52,6 +57,7 @@ class TextFragment:
     y0: float
     x1: float
     y1: float
+    confidence: float | None = None
 
     @property
     def bbox(self) -> list[float]:
@@ -108,12 +114,14 @@ def extract_native_pdf(data: bytes) -> NativePdfResult:
 
 def fragments_from_page(page: PageText) -> list[TextFragment]:
     """Group content words into draw-call-like text fragments with page coordinates."""
+    is_ocr = page.method == "ocr"
     groups: dict[tuple[int, int], list[Word]] = {}
     for word in page.words:
-        if word.x1 < MIN_CONTENT_X:
-            continue
-        if (word.x1 - word.x0) > MAX_CONTENT_WORD_WIDTH:
-            continue  # rotated watermark word
+        if not is_ocr:
+            if word.x1 < MIN_CONTENT_X:
+                continue
+            if (word.x1 - word.x0) > MAX_CONTENT_WORD_WIDTH:
+                continue  # rotated watermark word
         if not word.text.strip():
             continue
         groups.setdefault((word.block_no, word.line_no), []).append(word)
@@ -123,6 +131,8 @@ def fragments_from_page(page: PageText) -> list[TextFragment]:
         text = " ".join(w.text for w in words).strip()
         if not text:
             continue
+        scores = [w.confidence for w in words if w.confidence is not None]
+        confidence = min(scores) if scores else None
         fragments.append(
             TextFragment(
                 page=page.number,
@@ -131,6 +141,7 @@ def fragments_from_page(page: PageText) -> list[TextFragment]:
                 y0=min(w.y0 for w in words),
                 x1=max(w.x1 for w in words),
                 y1=max(w.y1 for w in words),
+                confidence=confidence,
             )
         )
     fragments.sort(key=lambda f: (round(f.y0, 1), f.x0))

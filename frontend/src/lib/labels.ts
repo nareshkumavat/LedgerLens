@@ -204,6 +204,8 @@ export const COMPARED_VALUE_LABELS: Record<string, string> = {
 export const VALIDATION_FLAG_LABELS: Record<string, string> = {
   correction_conflict: 'Reprocessing conflict',
   correction_source_missing: 'Correction source missing',
+  low_ocr_confidence: 'Low OCR score',
+  ocr_evidence_unmapped: 'Evidence box unavailable',
   missing_value: 'Missing value',
   value_not_available: 'Value not available',
   date_unparsed: 'Date not parsed',
@@ -216,6 +218,12 @@ export const VALIDATION_FLAG_LABELS: Record<string, string> = {
   tax_rate_unparsed: 'Tax rate not parsed',
 }
 
+export const EXTRACTION_METHOD_LABELS: Record<string, string> = {
+  native: 'Native text',
+  ocr: 'Offline OCR',
+  mixed: 'Mixed (native + OCR)',
+}
+
 export const EXTRACTION_WARNING_LABELS: Record<string, string> = {
   line_items_not_found: 'No line-item table was found in this document.',
   no_recognized_fields: 'No header fields were recognised.',
@@ -223,6 +231,8 @@ export const EXTRACTION_WARNING_LABELS: Record<string, string> = {
   unrelated_page_ignored: 'A page for a different document type was ignored.',
   document_type_detected_from_layout: 'The document type was detected from the table layout.',
   layout_document_type_mismatch: 'The table layout does not match the selected document type.',
+  ocr_low_confidence: 'Some OCR-read values had low recognition scores. Verify them carefully against the original file.',
+  ocr_evidence_unmapped: 'Some OCR text could not be mapped to a highlight box on the page. Check the original file.',
 }
 
 export function processingStatusTone(status: string): Tone {

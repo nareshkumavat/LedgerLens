@@ -53,6 +53,17 @@ def _image_dimensions(
     except Exception as exc:
         raise AppError(400, "corrupted_image", "The image cannot be read.") from exc
     _check_pixel_cap(width, height, max_pixels)
+    if media_type in ("image/jpeg", "image/jpg"):
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as im:
+                orientation = im.getexif().get(274)  # EXIF Orientation tag
+            if orientation in (5, 6, 7, 8):
+                width, height = height, width
+        except Exception:
+            pass
     return width, height
 
 
