@@ -264,11 +264,25 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     expect(priceInput.value).toBe(originalPrice)
     await user.clear(priceInput)
     await user.type(priceInput, 'abc')
+    await screen.findByText('1 unsaved change')
     await user.click(screen.getByRole('button', { name: 'Save changes' }))
     await screen.findByText('Corrections were not saved')
     expect(screen.getByText(/Invalid correction/i)).toBeInTheDocument()
+    // Failed save keeps edited value and dirty state so retry works without re-entering.
+    expect(screen.getByLabelText('Row 1 unit price')).toHaveValue('abc')
+    expect(screen.getByText('1 unsaved change')).toBeInTheDocument()
+    // Cancel discard keeps the edit; confirming discard restores the last persisted value.
     await user.click(screen.getByRole('button', { name: 'Discard changes' }))
+    const discardDialog = await screen.findByRole('dialog')
+    expect(within(discardDialog).getByText('Discard unsaved changes?')).toBeInTheDocument()
+    await user.click(within(discardDialog).getByRole('button', { name: 'Keep editing' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('Row 1 unit price')).toHaveValue('abc')
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }))
+    const confirmDiscardDialog = await screen.findByRole('dialog')
+    await user.click(within(confirmDiscardDialog).getByRole('button', { name: 'Discard changes' }))
     await waitFor(() => expect(screen.getByLabelText('Row 1 unit price')).toHaveValue(originalPrice))
+    expect(screen.queryByText('1 unsaved change')).not.toBeInTheDocument()
   })
 
   it('3. shows a reprocessing conflict and requires a deliberate decision', async () => {
@@ -626,7 +640,126 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     expect(screen.getAllByText(String(overview.discrepancies)).length).toBeGreaterThan(0)
   })
 
-  it('7. made no external network requests', () => {
+  it('7. protects unsaved edits on navigation, refresh, failed save retry, and in-flight edits', async () => {
+    const doc = await uploadProcessedFile(pdfFile(1, 'po'))
+    const initial = await api.getExtraction(doc.id)
+    const supplier = initial.fields.find((field) => field.field_name === 'supplier_name')!
+    const origSupplier = supplier.corrected_value ?? supplier.normalised_value ?? supplier.raw_value ?? ''
+    expect(origSupplier.length).toBeGreaterThan(0)
+
+    const user = userEvent.setup()
+    renderAt(`/documents/${doc.id}`)
+    await waitHeading('txn_0001_po.pdf')
+    const supplierInput = (await screen.findByLabelText('Supplier name value')) as HTMLInputElement
+    await waitFor(() => expect(supplierInput.value).toBe(origSupplier))
+
+    // Navigation with no unsaved changes proceeds without blocking.
+    const cleanUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(cleanUnload)
+    expect(cleanUnload.defaultPrevented).toBe(false)
+    await clickNav(user, 'Documents')
+    await waitHeading('Documents')
+    expect(screen.queryByText('Leave with unsaved changes?')).not.toBeInTheDocument()
+
+    // Reopen extraction review, edit, verify dirty state & beforeunload active.
+    const row = (await screen.findByText('txn_0001_po.pdf')).closest('tr') as HTMLElement
+    await user.click(within(row).getByRole('link', { name: 'Review' }))
+    await waitHeading('txn_0001_po.pdf')
+    const input = (await screen.findByLabelText('Supplier name value')) as HTMLInputElement
+    await waitFor(() => expect(input.value).toBe(origSupplier))
+
+    await user.clear(input)
+    await user.type(input, 'Draft Supplier A')
+    await screen.findByText('1 unsaved change')
+    const dirtyUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(dirtyUnload)
+    expect(dirtyUnload.defaultPrevented).toBe(true)
+
+    // Reverting to persisted value clears dirty state and unregisters beforeunload.
+    await user.clear(input)
+    await user.type(input, origSupplier)
+    await waitFor(() => expect(screen.queryByText('1 unsaved change')).not.toBeInTheDocument())
+    const revertedUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(revertedUnload)
+    expect(revertedUnload.defaultPrevented).toBe(false)
+
+    // Edit again and block in-app navigation -> Stay preserves edit -> Discard and leave navigates.
+    await user.clear(input)
+    await user.type(input, 'Draft Supplier B')
+    await screen.findByText('1 unsaved change')
+    await clickNav(user, 'Documents')
+    let navDialog = await screen.findByRole('dialog')
+    expect(within(navDialog).getByText('Leave with unsaved changes?')).toBeInTheDocument()
+    await user.click(within(navDialog).getByRole('button', { name: 'Stay on page' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('Supplier name value')).toHaveValue('Draft Supplier B')
+
+    await clickNav(user, 'Documents')
+    navDialog = await screen.findByRole('dialog')
+    await user.click(within(navDialog).getByRole('button', { name: 'Discard and leave' }))
+    await waitHeading('Documents')
+
+    // Verify backend persisted value was untouched by discarding.
+    const afterLeave = await api.getExtraction(doc.id)
+    expect(afterLeave.fields.find((f) => f.field_name === 'supplier_name')?.corrected_value).toBeNull()
+
+    // Reopen, edit while PATCH is in flight, verify stale response never overwrites newer edit.
+    const row2 = (await screen.findByText('txn_0001_po.pdf')).closest('tr') as HTMLElement
+    await user.click(within(row2).getByRole('link', { name: 'Review' }))
+    await waitHeading('txn_0001_po.pdf')
+    const input2 = (await screen.findByLabelText('Supplier name value')) as HTMLInputElement
+    await waitFor(() => expect(input2.value).toBe(origSupplier))
+
+    await user.clear(input2)
+    await user.type(input2, 'Inflight v1')
+
+    let releasePatch!: () => void
+    const patchGate = new Promise<void>((resolve) => {
+      releasePatch = resolve
+    })
+    let interceptedOnce = false
+    const currentFetch = globalThis.fetch
+    globalThis.fetch = (async (reqInput: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof reqInput === 'string' ? reqInput : reqInput instanceof URL ? reqInput.toString() : reqInput.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (!interceptedOnce && method === 'PATCH' && url.includes(`/api/documents/${doc.id}/extraction`)) {
+        interceptedOnce = true
+        const resp = await currentFetch(reqInput, init)
+        await patchGate
+        return resp
+      }
+      return currentFetch(reqInput, init)
+    }) as typeof fetch
+
+    try {
+      await user.click(screen.getByRole('button', { name: 'Save changes' }))
+      await screen.findAllByText('Saving…')
+      // Type newer edit while the v1 PATCH response is still in flight.
+      await user.clear(input2)
+      await user.type(input2, 'Newer v2')
+      releasePatch()
+      await waitFor(() => expect(screen.queryAllByText('Saving…')).toHaveLength(0))
+    } finally {
+      globalThis.fetch = currentFetch
+    }
+
+    expect(screen.getByLabelText('Supplier name value')).toHaveValue('Newer v2')
+    expect(screen.getByText('1 unsaved change')).toBeInTheDocument()
+
+    // Save the newer value and confirm clean navigation proceeds without warning.
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(screen.getByText(/Saved ·/)).toBeInTheDocument())
+    const savedExtraction = await api.getExtraction(doc.id)
+    expect(savedExtraction.fields.find((f) => f.field_name === 'supplier_name')?.corrected_value).toBe('Newer v2')
+    const afterSaveUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(afterSaveUnload)
+    expect(afterSaveUnload.defaultPrevented).toBe(false)
+    await clickNav(user, 'Documents')
+    await waitHeading('Documents')
+    expect(screen.queryByText('Leave with unsaved changes?')).not.toBeInTheDocument()
+  })
+
+  it('8. made no external network requests', () => {
     expect(requests.length).toBeGreaterThan(0)
     const external = requests.filter((url) => {
       if (url.startsWith('blob:') || url.startsWith('data:')) return false

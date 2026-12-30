@@ -1,5 +1,11 @@
 import * as React from 'react'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import {
+  Navigate,
+  Route,
+  RouterProvider,
+  createBrowserRouter,
+  createRoutesFromElements,
+} from 'react-router-dom'
 import { getHealth } from './lib/api'
 import type { HealthOut } from './lib/types'
 import { HealthProvider } from './components/AppContext'
@@ -13,9 +19,9 @@ import { TransactionsPage } from './pages/TransactionsPage'
 import { NewTransactionPage } from './pages/NewTransactionPage'
 import { TransactionDetailPage } from './pages/TransactionDetailPage'
 
-export function AppRoutes() {
-  return (
-    <Routes>
+function buildRouter() {
+  return createBrowserRouter(
+    createRoutesFromElements(
       <Route element={<Layout />}>
         <Route index element={<OverviewPage />} />
         <Route path="documents" element={<DocumentsPage />} />
@@ -24,9 +30,14 @@ export function AppRoutes() {
         <Route path="transactions/new" element={<NewTransactionPage />} />
         <Route path="transactions/:transactionId" element={<TransactionDetailPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
-      </Route>
-    </Routes>
+      </Route>,
+    ),
   )
+}
+
+function RoutedApp() {
+  const router = React.useMemo(() => buildRouter(), [])
+  return <RouterProvider router={router} />
 }
 
 export default function App() {
@@ -69,9 +80,7 @@ export default function App() {
   return (
     <HealthProvider health={health}>
       <ToastProvider>
-        <BrowserRouter>
-          <AppRoutes />
-        </BrowserRouter>
+        <RoutedApp />
       </ToastProvider>
     </HealthProvider>
   )

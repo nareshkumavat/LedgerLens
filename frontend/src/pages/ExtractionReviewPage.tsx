@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useBlocker, useParams } from 'react-router-dom'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -33,25 +33,37 @@ import {
   KEY_DOCUMENT_FIELDS,
   LINE_FIELD_LABELS,
   VALIDATION_FLAG_LABELS,
+  formatDateTime,
   formatINR,
   labelFor,
 } from '../lib/labels'
 import {
+  buildFieldDrafts,
+  buildLineDrafts,
   conflictingFieldKeys,
   conflictingFields,
+  editableLineKeys,
   fieldEffective,
   findPreviousExtractedValue,
+  getDirtyFields,
+  getDirtyLines,
   hasFlag,
+  initialFieldInput,
+  initialLineInput,
   lineCorrected,
   lineNorm,
   lineRaw,
   lineValue,
+  mergeDraftsAfterServerUpdate,
   quantityKeyForDocument,
+  type FieldDrafts,
+  type LineDrafts,
 } from '../lib/extraction'
 import { Alert } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
+import { ConfirmDialog } from '../components/ui/confirm-dialog'
 import { Dialog, DialogContent } from '../components/ui/dialog'
 import { Spinner } from '../components/ui/progress'
 import { ErrorState, LoadingState, PageHeader } from '../components/StateViews'
@@ -70,12 +82,14 @@ interface EvidenceTarget {
   label: string
 }
 
-function initialFieldInput(field: ExtractedField): string {
-  return field.corrected_value ?? field.normalised_value ?? field.raw_value ?? ''
-}
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
 
-function initialLineInput(item: LineItem, key: LineKey): string {
-  return lineCorrected(item, key) ?? lineNorm(item, key) ?? lineRaw(item, key) ?? ''
+function cloneLineDrafts(drafts: LineDrafts): LineDrafts {
+  const copy: LineDrafts = {}
+  for (const [id, row] of Object.entries(drafts)) {
+    copy[Number(id)] = { ...row }
+  }
+  return copy
 }
 
 function fieldResolvedValue(field: ExtractedField, rawInput: string): string | null {
@@ -138,11 +152,12 @@ export function ExtractionReviewPage() {
   const [loading, setLoading] = React.useState(true)
   const [loadError, setLoadError] = React.useState<string | null>(null)
 
-  const [fieldDrafts, setFieldDrafts] = React.useState<Record<string, string>>({})
-  const [lineDrafts, setLineDrafts] = React.useState<Record<number, Record<string, string>>>({})
+  const [fieldDrafts, setFieldDrafts] = React.useState<FieldDrafts>({})
+  const [lineDrafts, setLineDrafts] = React.useState<LineDrafts>({})
 
   const [reason, setReason] = React.useState('')
-  const [saving, setSaving] = React.useState(false)
+  const [saveState, setSaveState] = React.useState<SaveState>('idle')
+  const [lastSavedAt, setLastSavedAt] = React.useState<string | null>(null)
   const [saveError, setSaveError] = React.useState<string | null>(null)
 
   const [reprocessing, setReprocessing] = React.useState(false)
@@ -151,26 +166,57 @@ export function ExtractionReviewPage() {
   const [conflictBusy, setConflictBusy] = React.useState<string | null>(null)
   const [conflictError, setConflictError] = React.useState<string | null>(null)
 
+  const [discardConfirmOpen, setDiscardConfirmOpen] = React.useState(false)
+  const [reprocessConfirmOpen, setReprocessConfirmOpen] = React.useState(false)
+
   const [evidenceTarget, setEvidenceTarget] = React.useState<EvidenceTarget | null>(null)
 
-  const applyExtraction = React.useCallback((data: ExtractionOut) => {
-    setExtraction(data)
-    const nextFields: Record<string, string> = {}
-    for (const field of data.fields) nextFields[field.field_name] = initialFieldInput(field)
-    setFieldDrafts(nextFields)
-    const qtyKey = quantityKeyForDocument(data.document_type)
-    const nextLines: Record<number, Record<string, string>> = {}
-    for (const item of data.line_items) {
-      nextLines[item.id] = {
-        description: initialLineInput(item, 'description'),
-        sku: initialLineInput(item, 'sku'),
-        [qtyKey]: initialLineInput(item, qtyKey),
-        unit: initialLineInput(item, 'unit'),
-        unit_price: initialLineInput(item, 'unit_price'),
-        line_amount: initialLineInput(item, 'line_amount'),
-      }
+  const mountedRef = React.useRef(true)
+  const saveInFlightRef = React.useRef(false)
+  const latestExtractionRef = React.useRef<ExtractionOut | null>(null)
+  const latestFieldDraftsRef = React.useRef<FieldDrafts>({})
+  const latestLineDraftsRef = React.useRef<LineDrafts>({})
+  const latestReasonRef = React.useRef('')
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
+  }, [])
+
+  const applyExtraction = React.useCallback((data: ExtractionOut) => {
+    const nextFields = buildFieldDrafts(data)
+    const nextLines = buildLineDrafts(data)
+    latestExtractionRef.current = data
+    latestFieldDraftsRef.current = nextFields
+    latestLineDraftsRef.current = nextLines
+    setExtraction(data)
+    setFieldDrafts(nextFields)
     setLineDrafts(nextLines)
+  }, [])
+
+  const updateFieldDraft = React.useCallback((fieldName: string, value: string) => {
+    const next = { ...latestFieldDraftsRef.current, [fieldName]: value }
+    latestFieldDraftsRef.current = next
+    setFieldDrafts(next)
+    setSaveState((current) => (current === 'saved' ? 'idle' : current))
+  }, [])
+
+  const updateLineDraft = React.useCallback((itemId: number, key: LineKey, value: string) => {
+    const prevRow = latestLineDraftsRef.current[itemId] ?? {}
+    const next = {
+      ...latestLineDraftsRef.current,
+      [itemId]: { ...prevRow, [key]: value },
+    }
+    latestLineDraftsRef.current = next
+    setLineDrafts(next)
+    setSaveState((current) => (current === 'saved' ? 'idle' : current))
+  }, [])
+
+  const updateReason = React.useCallback((value: string) => {
+    latestReasonRef.current = value
+    setReason(value)
   }, [])
 
   const loadAll = React.useCallback(async () => {
@@ -187,13 +233,20 @@ export function ExtractionReviewPage() {
         getExtraction(docId),
         getDocumentHistory(docId),
       ])
+      if (!mountedRef.current) return
       setDoc(docData)
       applyExtraction(extractionData)
       setHistory(historyData)
+      latestReasonRef.current = ''
+      setReason('')
+      setSaveState('idle')
+      setSaveError(null)
+      setLastSavedAt(null)
     } catch (err) {
+      if (!mountedRef.current) return
       setLoadError(err instanceof Error ? err.message : 'The document could not be loaded.')
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [applyExtraction, docId])
 
@@ -201,9 +254,59 @@ export function ExtractionReviewPage() {
     void loadAll()
   }, [loadAll])
 
+  const dirtyFields = React.useMemo(
+    () => (extraction ? getDirtyFields(extraction, fieldDrafts) : []),
+    [extraction, fieldDrafts],
+  )
+  const dirtyLines = React.useMemo(
+    () => (extraction ? getDirtyLines(extraction, lineDrafts) : []),
+    [extraction, lineDrafts],
+  )
+  const dirtyCount = dirtyFields.length + dirtyLines.length
+  const hasUnsavedChanges = dirtyCount > 0
+  const saving = saveState === 'saving'
+
+  // Clear stale error banner if the user manually reverts every field back to baseline.
+  React.useEffect(() => {
+    if (!hasUnsavedChanges && saveState === 'error') {
+      setSaveState('idle')
+      setSaveError(null)
+    }
+  }, [hasUnsavedChanges, saveState])
+
+  // Block in-app navigation and browser back/forward only when unsaved edits exist.
+  const shouldBlockNavigation = React.useCallback(
+    ({
+      currentLocation,
+      nextLocation,
+    }: {
+      currentLocation: { pathname: string; search: string }
+      nextLocation: { pathname: string; search: string }
+    }) =>
+      hasUnsavedChanges &&
+      (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search),
+    [hasUnsavedChanges],
+  )
+  const blocker = useBlocker(shouldBlockNavigation)
+
+  // Register browser refresh / tab close warning only while changes are unsaved.
+  React.useEffect(() => {
+    if (!hasUnsavedChanges) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+    }
+  }, [hasUnsavedChanges])
+
   const refreshHistory = async () => {
     try {
-      setHistory(await getDocumentHistory(docId))
+      const nextHistory = await getDocumentHistory(docId)
+      if (!mountedRef.current) return
+      setHistory(nextHistory)
     } catch {
       // History refresh is not critical for the current view.
     }
@@ -229,6 +332,7 @@ export function ExtractionReviewPage() {
 
   const events: HistoryEvent[] = history?.events ?? []
   const qtyKey = quantityKeyForDocument(extraction.document_type)
+  const lineKeys = editableLineKeys(extraction.document_type)
 
   const keyFields = KEY_DOCUMENT_FIELDS.map((name) =>
     extraction.fields.find((field) => field.field_name === name),
@@ -261,61 +365,105 @@ export function ExtractionReviewPage() {
   const hasConflicts =
     fieldConflicts.length + lineConflicts.length + sourceMissingFields.length + sourceMissingLines.length > 0
 
-  const dirtyFields = extraction.fields.filter(
-    (field) => (fieldDrafts[field.field_name] ?? initialFieldInput(field)) !== initialFieldInput(field),
-  )
-  const dirtyLines: { item: LineItem; key: LineKey }[] = []
-  for (const item of extraction.line_items) {
-    const draft = lineDrafts[item.id] ?? {}
-    const keys: LineKey[] = ['description', 'sku', qtyKey, 'unit', 'unit_price', 'line_amount']
-    for (const key of keys) {
-      const current = draft[key] ?? initialLineInput(item, key)
-      if (current !== initialLineInput(item, key)) dirtyLines.push({ item, key })
-    }
-  }
-  const dirtyCount = dirtyFields.length + dirtyLines.length
-
   const saveCorrections = async () => {
-    if (dirtyCount === 0) return
-    setSaving(true)
+    if (dirtyCount === 0 || saveInFlightRef.current) return
+    saveInFlightRef.current = true
+    setSaveState('saving')
     setSaveError(null)
+
+    const sentExtraction = extraction
+    const sentFieldDrafts: FieldDrafts = { ...latestFieldDraftsRef.current }
+    const sentLineDrafts: LineDrafts = cloneLineDrafts(latestLineDraftsRef.current)
+    const sentReasonRaw = latestReasonRef.current
+    const savedFieldNames = dirtyFields.map((field) => field.field_name)
+    const savedLineTargets = dirtyLines.map((entry) => ({ id: entry.item.id, key: entry.key }))
+
     try {
       const body: ExtractionPatchBody = {
         fields: dirtyFields.map((field) => ({
           field_name: field.field_name,
-          corrected_value: fieldResolvedValue(field, fieldDrafts[field.field_name] ?? initialFieldInput(field)),
+          corrected_value: fieldResolvedValue(field, sentFieldDrafts[field.field_name] ?? initialFieldInput(field)),
         })),
         line_items: [],
-        reason: reason.trim() || null,
+        reason: sentReasonRaw.trim() || null,
       }
       const byItem = new Map<number, { id: number } & Record<string, string | number | null>>()
       for (const entry of dirtyLines) {
-        const draftValue = lineDrafts[entry.item.id]?.[entry.key] ?? initialLineInput(entry.item, entry.key)
+        const draftValue = sentLineDrafts[entry.item.id]?.[entry.key] ?? initialLineInput(entry.item, entry.key)
         const payload = byItem.get(entry.item.id) ?? { id: entry.item.id }
         payload[entry.key] = lineResolvedValue(entry.item, entry.key, draftValue)
         byItem.set(entry.item.id, payload)
       }
       body.line_items = Array.from(byItem.values())
+
       const updated = await patchExtraction(docId, body)
-      applyExtraction(updated)
-      setReason('')
+      if (!mountedRef.current) return
+
+      // Merge response against the latest live drafts so edits typed while the
+      // save request was in flight are never overwritten by an older snapshot.
+      const merged = mergeDraftsAfterServerUpdate({
+        nextExtraction: updated,
+        prevExtraction: sentExtraction,
+        currentFieldDrafts: latestFieldDraftsRef.current,
+        currentLineDrafts: latestLineDraftsRef.current,
+        sentFieldDrafts,
+        sentLineDrafts,
+        savedFieldNames,
+        savedLineTargets,
+      })
+      latestExtractionRef.current = updated
+      latestFieldDraftsRef.current = merged.fieldDrafts
+      latestLineDraftsRef.current = merged.lineDrafts
+      setExtraction(updated)
+      setFieldDrafts(merged.fieldDrafts)
+      setLineDrafts(merged.lineDrafts)
+
+      if (latestReasonRef.current === sentReasonRaw) {
+        latestReasonRef.current = ''
+        setReason('')
+      }
+
+      const remainingDirty =
+        getDirtyFields(updated, merged.fieldDrafts).length +
+        getDirtyLines(updated, merged.lineDrafts).length
+      setLastSavedAt(new Date().toISOString())
+      setSaveState(remainingDirty > 0 ? 'idle' : 'saved')
+
       await refreshHistory()
-      notify('success', 'Corrections saved', 'Extracted values were updated. Original values are preserved.')
+      if (!mountedRef.current) return
+      notify(
+        'success',
+        'Corrections saved',
+        remainingDirty > 0
+          ? 'Submitted corrections were saved. Your newer unsaved edits were kept.'
+          : 'Extracted values were updated. Original values are preserved.',
+      )
     } catch (err) {
+      if (!mountedRef.current) return
+      setSaveState('error')
       setSaveError(err instanceof Error ? err.message : 'The corrections could not be saved.')
     } finally {
-      setSaving(false)
+      saveInFlightRef.current = false
     }
   }
 
   const discardChanges = () => {
     applyExtraction(extraction)
+    latestReasonRef.current = ''
     setReason('')
     setSaveError(null)
+    setSaveState('idle')
+    setDiscardConfirmOpen(false)
   }
 
-  const reprocess = async () => {
-    if (reprocessing) return
+  const requestDiscard = () => {
+    if (dirtyCount === 0 || saving) return
+    setDiscardConfirmOpen(true)
+  }
+
+  const performReprocess = async () => {
+    if (reprocessing || saveInFlightRef.current) return
+    setReprocessConfirmOpen(false)
     setReprocessing(true)
     setProcessError(null)
     setConflictError(null)
@@ -325,6 +473,7 @@ export function ExtractionReviewPage() {
       let attempts = 0
       while (current.state !== 'completed' && current.state !== 'failed' && attempts < 90) {
         await new Promise((resolve) => setTimeout(resolve, 450))
+        if (!mountedRef.current) return
         attempts += 1
         current = await getJob(job.id)
       }
@@ -333,19 +482,34 @@ export function ExtractionReviewPage() {
         getExtraction(docId),
         getDocumentHistory(docId),
       ])
+      if (!mountedRef.current) return
       setDoc(docData)
       applyExtraction(extractionData)
       setHistory(historyData)
+      latestReasonRef.current = ''
+      setReason('')
+      setSaveError(null)
+      setSaveState('idle')
       if (current.state === 'completed') {
         notify('success', 'Reprocessing complete', 'New extraction values were loaded. Saved corrections were kept.')
       } else {
         setProcessError(current.last_error || docData.error_message || 'Processing failed.')
       }
     } catch (err) {
+      if (!mountedRef.current) return
       setProcessError(err instanceof Error ? err.message : 'The document could not be processed.')
     } finally {
-      setReprocessing(false)
+      if (mountedRef.current) setReprocessing(false)
     }
+  }
+
+  const requestReprocess = () => {
+    if (reprocessing || saving) return
+    if (hasUnsavedChanges) {
+      setReprocessConfirmOpen(true)
+      return
+    }
+    void performReprocess()
   }
 
   const resolve = async (
@@ -358,15 +522,47 @@ export function ExtractionReviewPage() {
       decision: 'keep_correction' | 'accept_extraction'
     },
   ) => {
+    if (conflictBusy !== null || saving) return
     setConflictBusy(busyKey)
     setConflictError(null)
+
+    const prevExtraction = latestExtractionRef.current ?? extraction
+    const sentFieldDrafts: FieldDrafts = { ...latestFieldDraftsRef.current }
+    const sentLineDrafts: LineDrafts = cloneLineDrafts(latestLineDraftsRef.current)
+    const savedFieldNames =
+      body.target === 'field' && body.field_name ? [body.field_name] : []
+    const savedLineTargets =
+      body.target === 'line_item' && body.line_item_id !== undefined && body.key
+        ? [{ id: body.line_item_id, key: body.key as LineKey }]
+        : []
+
     try {
       const updated = await resolveConflict(docId, {
         ...body,
         reason: body.decision === 'keep_correction' ? 'Kept the saved user correction.' : 'Accepted the new extracted value.',
       })
-      applyExtraction(updated)
+      if (!mountedRef.current) return
+
+      // Preserve any unsaved edits on unrelated fields/lines (or edited in flight).
+      const merged = mergeDraftsAfterServerUpdate({
+        nextExtraction: updated,
+        prevExtraction,
+        currentFieldDrafts: latestFieldDraftsRef.current,
+        currentLineDrafts: latestLineDraftsRef.current,
+        sentFieldDrafts,
+        sentLineDrafts,
+        savedFieldNames,
+        savedLineTargets,
+      })
+      latestExtractionRef.current = updated
+      latestFieldDraftsRef.current = merged.fieldDrafts
+      latestLineDraftsRef.current = merged.lineDrafts
+      setExtraction(updated)
+      setFieldDrafts(merged.fieldDrafts)
+      setLineDrafts(merged.lineDrafts)
+
       await refreshHistory()
+      if (!mountedRef.current) return
       notify(
         'success',
         body.decision === 'keep_correction' ? 'Correction kept' : 'Extracted value used',
@@ -375,9 +571,10 @@ export function ExtractionReviewPage() {
           : 'The correction was replaced with the new extracted value.',
       )
     } catch (err) {
+      if (!mountedRef.current) return
       setConflictError(err instanceof Error ? err.message : 'The conflict decision could not be saved.')
     } finally {
-      setConflictBusy(null)
+      if (mountedRef.current) setConflictBusy(null)
     }
   }
 
@@ -413,7 +610,7 @@ export function ExtractionReviewPage() {
               Original file
             </a>
             {!ocrBlocked && (
-              <Button variant="outline" onClick={() => void reprocess()} disabled={busyProcessing}>
+              <Button variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
                 {busyProcessing ? <Spinner /> : <RefreshCw className="h-4 w-4" />}
                 {busyProcessing ? 'Reprocessing…' : 'Reprocess document'}
               </Button>
@@ -434,7 +631,7 @@ export function ExtractionReviewPage() {
             {extraction.error_message || 'The document could not be extracted.'}
             {!ocrBlocked && (
               <div className="mt-2">
-                <Button size="sm" variant="outline" onClick={() => void reprocess()} disabled={busyProcessing}>
+                <Button size="sm" variant="outline" onClick={requestReprocess} disabled={busyProcessing || saving}>
                   Retry processing
                 </Button>
               </div>
@@ -446,7 +643,7 @@ export function ExtractionReviewPage() {
             variant="info"
             title="This document has not been processed yet"
             actions={
-              <Button size="sm" onClick={() => void reprocess()} disabled={busyProcessing}>
+              <Button size="sm" onClick={requestReprocess} disabled={busyProcessing || saving}>
                 Process document
               </Button>
             }
@@ -532,7 +729,7 @@ export function ExtractionReviewPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={conflictBusy !== null}
+                        disabled={conflictBusy !== null || saving}
                         onClick={() => void resolve(key, { target: 'field', field_name: field.field_name, decision: 'keep_correction' })}
                       >
                         {conflictBusy === key && <Spinner />}
@@ -540,7 +737,7 @@ export function ExtractionReviewPage() {
                       </Button>
                       <Button
                         size="sm"
-                        disabled={conflictBusy !== null}
+                        disabled={conflictBusy !== null || saving}
                         onClick={() => void resolve(key, { target: 'field', field_name: field.field_name, decision: 'accept_extraction' })}
                       >
                         Use new extracted value
@@ -590,7 +787,7 @@ export function ExtractionReviewPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={conflictBusy !== null}
+                        disabled={conflictBusy !== null || saving}
                         onClick={() =>
                           void resolve(busyKey, {
                             target: 'line_item',
@@ -605,7 +802,7 @@ export function ExtractionReviewPage() {
                       </Button>
                       <Button
                         size="sm"
-                        disabled={conflictBusy !== null}
+                        disabled={conflictBusy !== null || saving}
                         onClick={() =>
                           void resolve(busyKey, {
                             target: 'line_item',
@@ -664,9 +861,7 @@ export function ExtractionReviewPage() {
                         key={field.field_name}
                         field={field}
                         draft={fieldDrafts[field.field_name] ?? initialFieldInput(field)}
-                        onChange={(value) =>
-                          setFieldDrafts((current) => ({ ...current, [field.field_name]: value }))
-                        }
+                        onChange={(value) => updateFieldDraft(field.field_name, value)}
                         onOpenEvidence={setEvidenceTarget}
                       />
                     ))}
@@ -692,9 +887,7 @@ export function ExtractionReviewPage() {
                           key={field.field_name}
                           field={field}
                           draft={fieldDrafts[field.field_name] ?? initialFieldInput(field)}
-                          onChange={(value) =>
-                            setFieldDrafts((current) => ({ ...current, [field.field_name]: value }))
-                          }
+                          onChange={(value) => updateFieldDraft(field.field_name, value)}
                           onOpenEvidence={setEvidenceTarget}
                         />
                       ))}
@@ -721,7 +914,7 @@ export function ExtractionReviewPage() {
                     No line items were extracted from this document.
                   </p>
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="relative overflow-x-auto">
                     <table className="data-table">
                       <thead>
                         <tr>
@@ -742,53 +935,59 @@ export function ExtractionReviewPage() {
                         {extraction.line_items.map((item) => {
                           const draft = lineDrafts[item.id] ?? {}
                           const labelBase = `Row ${item.row_index + 1}`
+                          const rowDirty = lineKeys.some(
+                            (key) => (draft[key] ?? initialLineInput(item, key)) !== initialLineInput(item, key),
+                          )
+                          const cellProps = (key: LineKey) => {
+                            const value = draft[key] ?? initialLineInput(item, key)
+                            const changed = value !== initialLineInput(item, key)
+                            return {
+                              value,
+                              changed,
+                              className: `input-base${changed ? ' border-indigo-400 bg-indigo-50/30' : ''}`,
+                            }
+                          }
+                          const desc = cellProps('description')
+                          const sku = cellProps('sku')
+                          const qty = cellProps(qtyKey)
+                          const unit = cellProps('unit')
+                          const price = cellProps('unit_price')
+                          const amount = cellProps('line_amount')
                           return (
-                            <tr key={item.id}>
-                              <td className="align-top text-slate-500">
+                            <tr key={item.id} className={rowDirty ? 'bg-indigo-50/20' : undefined}>
+                              <td className="align-top text-slate-600">
                                 {item.row_index + 1}
                                 <span className="block text-[11px]">ID {item.id}</span>
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={desc.className}
                                   aria-label={`${labelBase} description`}
-                                  value={draft.description ?? initialLineInput(item, 'description')}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), description: event.target.value },
-                                    }))
-                                  }
+                                  value={desc.value}
+                                  onChange={(event) => updateLineDraft(item.id, 'description', event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, 'description')} norm={lineNorm(item, 'description')} />
+                                {desc.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={sku.className}
                                   aria-label={`${labelBase} SKU`}
-                                  value={draft.sku ?? initialLineInput(item, 'sku')}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), sku: event.target.value },
-                                    }))
-                                  }
+                                  value={sku.value}
+                                  onChange={(event) => updateLineDraft(item.id, 'sku', event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, 'sku')} norm={lineNorm(item, 'sku')} />
+                                {sku.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={qty.className}
                                   aria-label={`${labelBase} ${qtyKey === 'accepted_qty' ? 'accepted quantity' : 'quantity'}`}
-                                  value={draft[qtyKey] ?? initialLineInput(item, qtyKey)}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), [qtyKey]: event.target.value },
-                                    }))
-                                  }
+                                  value={qty.value}
+                                  onChange={(event) => updateLineDraft(item.id, qtyKey, event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, qtyKey)} norm={lineNorm(item, qtyKey)} />
+                                {qty.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                                 {qtyKey === 'accepted_qty' && (
                                   <p className="mt-1 text-[11px] text-slate-500">
                                     Received: {lineValue(item, 'received_qty') ?? '—'} · Ordered:{' '}
@@ -799,45 +998,33 @@ export function ExtractionReviewPage() {
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={unit.className}
                                   aria-label={`${labelBase} unit`}
-                                  value={draft.unit ?? initialLineInput(item, 'unit')}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), unit: event.target.value },
-                                    }))
-                                  }
+                                  value={unit.value}
+                                  onChange={(event) => updateLineDraft(item.id, 'unit', event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, 'unit')} norm={lineNorm(item, 'unit')} />
+                                {unit.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={price.className}
                                   aria-label={`${labelBase} unit price`}
-                                  value={draft.unit_price ?? initialLineInput(item, 'unit_price')}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), unit_price: event.target.value },
-                                    }))
-                                  }
+                                  value={price.value}
+                                  onChange={(event) => updateLineDraft(item.id, 'unit_price', event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, 'unit_price')} norm={lineNorm(item, 'unit_price')} />
+                                {price.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                               </td>
                               <td>
                                 <input
-                                  className="input-base"
+                                  className={amount.className}
                                   aria-label={`${labelBase} line amount`}
-                                  value={draft.line_amount ?? initialLineInput(item, 'line_amount')}
-                                  onChange={(event) =>
-                                    setLineDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: { ...(current[item.id] ?? {}), line_amount: event.target.value },
-                                    }))
-                                  }
+                                  value={amount.value}
+                                  onChange={(event) => updateLineDraft(item.id, 'line_amount', event.target.value)}
                                 />
                                 <ExtractedNote raw={lineRaw(item, 'line_amount')} norm={lineNorm(item, 'line_amount')} />
+                                {amount.changed && <p className="mt-0.5 text-[11px] font-medium text-indigo-700">Unsaved</p>}
                               </td>
                               <td>
                                 <SourceButton
@@ -850,13 +1037,14 @@ export function ExtractionReviewPage() {
                               <td>
                                 <div className="space-y-1">
                                   <FlagBadges flags={item.validation_flags} />
+                                  {rowDirty && <Badge tone="indigo">Unsaved</Badge>}
                                   {item.needs_review && !(item.validation_flags && item.validation_flags.length > 0) && (
                                     <Badge tone="amber">Needs review</Badge>
                                   )}
                                   {item.corrected_by && (
                                     <p className="text-[11px] text-slate-500">Corrected by {item.corrected_by}</p>
                                   )}
-                                  {!item.needs_review && !(item.validation_flags && item.validation_flags.length > 0) && (
+                                  {!rowDirty && !item.needs_review && !(item.validation_flags && item.validation_flags.length > 0) && (
                                     <span className="text-xs text-slate-600">No flags</span>
                                   )}
                                 </div>
@@ -871,49 +1059,78 @@ export function ExtractionReviewPage() {
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader>
-                <div>
-                  <CardTitle>Save corrections</CardTitle>
-                  <p className="mt-1 text-sm text-slate-500">
-                    {dirtyCount > 0
-                      ? `${dirtyCount} unsaved change${dirtyCount === 1 ? '' : 's'}. Changes are stored only when you save.`
-                      : 'No unsaved changes. Edit a field or line value above to create a correction.'}
-                  </p>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3">
+            <Card
+              className={`sticky bottom-2 z-20 bg-white shadow-md ${
+                dirtyCount > 0
+                  ? 'border-amber-300'
+                  : saveState === 'error'
+                    ? 'border-rose-300'
+                    : 'border-slate-200'
+              }`}
+            >
+              <CardContent className="space-y-2.5 px-4 py-3">
                 {saveError && (
                   <Alert variant="danger" title="Corrections were not saved">
                     {saveError}
                   </Alert>
                 )}
-                <div>
-                  <label htmlFor="correction-reason" className="field-label">
-                    Reason for changes (optional)
-                  </label>
-                  <textarea
-                    id="correction-reason"
-                    className="textarea-base mt-1"
-                    value={reason}
-                    onChange={(event) => setReason(event.target.value)}
-                    placeholder="For example: checked against the printed invoice"
-                    maxLength={500}
-                    disabled={saving}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button onClick={() => void saveCorrections()} disabled={saving || dirtyCount === 0}>
-                    {saving ? <Spinner /> : <Save className="h-4 w-4" />}
-                    {saving ? 'Saving…' : 'Save changes'}
-                  </Button>
-                  <Button variant="outline" onClick={discardChanges} disabled={saving || dirtyCount === 0}>
-                    <Undo2 className="h-4 w-4" />
-                    Discard changes
-                  </Button>
-                  {dirtyCount > 0 && (
-                    <span className="text-xs font-medium text-amber-800">{dirtyCount} unsaved change(s)</span>
-                  )}
+                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900">Save corrections</h2>
+                      <span aria-live="polite" className="inline-flex items-center">
+                        {saving ? (
+                          <Badge tone="blue">Saving…</Badge>
+                        ) : dirtyCount > 0 ? (
+                          <Badge tone="amber">
+                            {dirtyCount} unsaved change{dirtyCount === 1 ? '' : 's'}
+                          </Badge>
+                        ) : saveState === 'saved' ? (
+                          <Badge tone="emerald">
+                            Saved{lastSavedAt ? ` · ${formatDateTime(lastSavedAt)}` : ''}
+                          </Badge>
+                        ) : null}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      {saving
+                        ? 'Saving your corrections to local storage…'
+                        : saveState === 'error'
+                          ? 'Your edited values were kept. Review the error above and retry.'
+                          : dirtyCount > 0
+                            ? 'Changes are stored only when you save.'
+                            : saveState === 'saved'
+                              ? 'All corrections saved. Original extracted values remain preserved.'
+                              : 'No unsaved changes.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <div className="sm:w-64">
+                      <label htmlFor="correction-reason" className="sr-only">
+                        Reason for changes (optional)
+                      </label>
+                      <input
+                        id="correction-reason"
+                        type="text"
+                        className="input-base h-9 text-xs"
+                        value={reason}
+                        onChange={(event) => updateReason(event.target.value)}
+                        placeholder="Reason for changes (optional)"
+                        maxLength={500}
+                        disabled={saving}
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button size="sm" onClick={() => void saveCorrections()} disabled={saving || dirtyCount === 0}>
+                        {saving ? <Spinner /> : <Save className="h-3.5 w-3.5" aria-hidden="true" />}
+                        {saving ? 'Saving…' : 'Save changes'}
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={requestDiscard} disabled={saving || dirtyCount === 0}>
+                        <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        Discard changes
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -950,8 +1167,8 @@ export function ExtractionReviewPage() {
                       <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
                       <div>
                         <p className="font-medium text-slate-800">{event.action.replace(/_/g, ' ')}</p>
-                        <p className="text-xs text-slate-500">
-                          {new Date(event.timestamp).toLocaleString('en-GB')} · {event.actor}
+                        <p className="text-xs text-slate-600">
+                          {formatDateTime(event.timestamp)} · {event.actor}
                           {event.reason ? ` · ${event.reason}` : ''}
                         </p>
                       </div>
@@ -962,6 +1179,47 @@ export function ExtractionReviewPage() {
           </Card>
         )}
       </div>
+
+      <ConfirmDialog
+        open={discardConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open) setDiscardConfirmOpen(false)
+        }}
+        title="Discard unsaved changes?"
+        description={`You have ${dirtyCount} unsaved change${dirtyCount === 1 ? '' : 's'}. Discarding restores the last saved values. Previously saved corrections and unresolved conflicts are not affected.`}
+        confirmLabel="Discard changes"
+        cancelLabel="Keep editing"
+        destructive
+        onConfirm={discardChanges}
+      />
+
+      <ConfirmDialog
+        open={reprocessConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open) setReprocessConfirmOpen(false)
+        }}
+        title="Discard unsaved changes and reprocess?"
+        description={`You have ${dirtyCount} unsaved change${dirtyCount === 1 ? '' : 's'}. Reprocessing reloads extracted data from the file and will discard your unsaved edits. Previously saved corrections are kept.`}
+        confirmLabel="Discard and reprocess"
+        cancelLabel="Cancel"
+        destructive
+        onConfirm={() => void performReprocess()}
+      />
+
+      <ConfirmDialog
+        open={blocker.state === 'blocked'}
+        onOpenChange={(open) => {
+          if (!open && blocker.state === 'blocked') blocker.reset()
+        }}
+        title="Leave with unsaved changes?"
+        description={`You have ${dirtyCount} unsaved change${dirtyCount === 1 ? '' : 's'}. Leaving this page discards your unsaved edits. Previously saved corrections remain safe.`}
+        confirmLabel="Discard and leave"
+        cancelLabel="Stay on page"
+        destructive
+        onConfirm={() => {
+          if (blocker.state === 'blocked') blocker.proceed()
+        }}
+      />
 
       <Dialog
         open={evidenceTarget !== null}
@@ -1006,11 +1264,12 @@ function FieldEditor({
   const flags = field.validation_flags ?? []
   return (
     <div>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <label htmlFor={inputId} className="field-label">
           {label}
         </label>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {changed && <Badge tone="indigo">Unsaved</Badge>}
           <FlagBadges flags={field.validation_flags} />
           {field.needs_review && flags.length === 0 && <Badge tone="amber">Needs review</Badge>}
           {field.page && (

@@ -4,13 +4,18 @@ import {
   bboxToImagePixels,
 } from './evidence'
 import {
+  buildFieldDrafts,
+  buildLineDrafts,
   conflictingFieldKeys,
   correctedDiffersFromNorm,
   fieldEffective,
   findPreviousExtractedValue,
   formatLineFindingHint,
+  getDirtyFields,
+  getDirtyLines,
   groupResultLabel,
   lineValue,
+  mergeDraftsAfterServerUpdate,
   summariseResult,
 } from './extraction'
 import { PROCESSING_STATUS_LABELS, RECONCILIATION_STATUS_LABELS, formatINR } from './labels'
@@ -220,5 +225,147 @@ describe('extraction helpers', () => {
       potentially_affected_amount: null,
     } as unknown as Finding
     expect(formatLineFindingHint(blankDiffPerUnit)).toBeNull()
+  })
+
+  it('tracks dirty fields accurately and clears dirty state on revert', () => {
+    const extraction = {
+      document_id: 1,
+      document_type: 'supplier_tax_invoice',
+      fields: [
+        { id: 1, field_name: 'supplier_name', raw_value: 'Raw Co', normalised_value: 'Norm Co', corrected_value: null },
+        { id: 2, field_name: 'document_number', raw_value: 'INV-1', normalised_value: 'INV-1', corrected_value: 'INV-001' },
+      ],
+      line_items: [
+        {
+          id: 10,
+          row_index: 0,
+          description_raw: 'Bolt',
+          description_norm: 'Bolt',
+          description_corrected: null,
+          sku_raw: 'B1',
+          sku_norm: 'B1',
+          sku_corrected: null,
+          quantity_raw: '5',
+          quantity_norm: '5',
+          quantity_corrected: null,
+          unit_raw: 'NOS',
+          unit_norm: 'NOS',
+          unit_corrected: null,
+          unit_price_raw: '10.00',
+          unit_price_norm: '10.00',
+          unit_price_corrected: null,
+          line_amount_raw: '50.00',
+          line_amount_norm: '50.00',
+          line_amount_corrected: null,
+        },
+      ],
+    } as unknown as Parameters<typeof buildFieldDrafts>[0]
+
+    const fieldDrafts = buildFieldDrafts(extraction)
+    const lineDrafts = buildLineDrafts(extraction)
+    expect(getDirtyFields(extraction, fieldDrafts)).toEqual([])
+    expect(getDirtyLines(extraction, lineDrafts)).toEqual([])
+
+    const editedFields = { ...fieldDrafts, supplier_name: 'Edited Co' }
+    const editedLines = { ...lineDrafts, 10: { ...lineDrafts[10], unit_price: '12.00' } }
+    expect(getDirtyFields(extraction, editedFields).map((f) => f.field_name)).toEqual(['supplier_name'])
+    expect(getDirtyLines(extraction, editedLines).map((e) => `${e.item.id}:${e.key}`)).toEqual(['10:unit_price'])
+
+    // Reverting to persisted values (including an existing corrected_value) clears dirty state.
+    const revertedFields = { ...editedFields, supplier_name: 'Norm Co', document_number: 'INV-001' }
+    const revertedLines = { ...editedLines, 10: { ...editedLines[10], unit_price: '10.00' } }
+    expect(getDirtyFields(extraction, revertedFields)).toEqual([])
+    expect(getDirtyLines(extraction, revertedLines)).toEqual([])
+  })
+
+  it('preserves newer in-flight edits and unrelated unsaved edits during server merges', () => {
+    const prev = {
+      document_id: 1,
+      document_type: 'supplier_tax_invoice',
+      fields: [
+        { id: 1, field_name: 'supplier_name', raw_value: 'Raw Co', normalised_value: 'Norm Co', corrected_value: null },
+        { id: 2, field_name: 'document_number', raw_value: 'INV-1', normalised_value: 'INV-1', corrected_value: null },
+      ],
+      line_items: [
+        {
+          id: 10,
+          row_index: 0,
+          description_raw: 'Bolt',
+          description_norm: 'Bolt',
+          description_corrected: null,
+          sku_raw: 'B1',
+          sku_norm: 'B1',
+          sku_corrected: null,
+          quantity_raw: '5',
+          quantity_norm: '5',
+          quantity_corrected: null,
+          unit_raw: 'NOS',
+          unit_norm: 'NOS',
+          unit_corrected: null,
+          unit_price_raw: '10.00',
+          unit_price_norm: '10.00',
+          unit_price_corrected: null,
+          line_amount_raw: '50.00',
+          line_amount_norm: '50.00',
+          line_amount_corrected: null,
+        },
+      ],
+    } as unknown as Parameters<typeof buildFieldDrafts>[0]
+
+    const next = {
+      ...prev,
+      fields: [
+        { id: 1, field_name: 'supplier_name', raw_value: 'Raw Co', normalised_value: 'Norm Co', corrected_value: 'Saved v1' },
+        { id: 2, field_name: 'document_number', raw_value: 'INV-1', normalised_value: 'INV-1', corrected_value: null },
+      ],
+      line_items: [
+        {
+          ...prev.line_items[0],
+          unit_price_corrected: '12.00',
+        },
+      ],
+    } as unknown as Parameters<typeof buildFieldDrafts>[0]
+
+    const sentFields = { ...buildFieldDrafts(prev), supplier_name: 'Saved v1' }
+    const sentLines = { 10: { ...buildLineDrafts(prev)[10], unit_price: '12' } }
+    // While PATCH is in flight, user edits supplier_name again AND edits document_number.
+    const currentFields = { ...sentFields, supplier_name: 'Newer v2', document_number: 'INV-DRAFT' }
+    const currentLines = sentLines
+
+    const mergedAfterSave = mergeDraftsAfterServerUpdate({
+      nextExtraction: next,
+      prevExtraction: prev,
+      currentFieldDrafts: currentFields,
+      currentLineDrafts: currentLines,
+      sentFieldDrafts: sentFields,
+      sentLineDrafts: sentLines,
+      savedFieldNames: ['supplier_name'],
+      savedLineTargets: [{ id: 10, key: 'unit_price' }],
+    })
+    // Same field edited in flight keeps newer draft and stays dirty.
+    expect(mergedAfterSave.fieldDrafts.supplier_name).toBe('Newer v2')
+    // Unrelated field edited in flight keeps draft and stays dirty.
+    expect(mergedAfterSave.fieldDrafts.document_number).toBe('INV-DRAFT')
+    // Saved line field not edited in flight adopts server-normalized baseline ('12.00').
+    expect(mergedAfterSave.lineDrafts[10].unit_price).toBe('12.00')
+    expect(getDirtyFields(next, mergedAfterSave.fieldDrafts).map((f) => f.field_name)).toEqual([
+      'supplier_name',
+      'document_number',
+    ])
+    expect(getDirtyLines(next, mergedAfterSave.lineDrafts)).toEqual([])
+
+    // Conflict resolution on supplier_name must keep an unrelated unsaved edit on document_number.
+    const preExistingDraftFields = { ...buildFieldDrafts(prev), document_number: 'INV-PRE-EXISTING' }
+    const mergedAfterResolve = mergeDraftsAfterServerUpdate({
+      nextExtraction: next,
+      prevExtraction: prev,
+      currentFieldDrafts: preExistingDraftFields,
+      currentLineDrafts: buildLineDrafts(prev),
+      sentFieldDrafts: preExistingDraftFields,
+      sentLineDrafts: buildLineDrafts(prev),
+      savedFieldNames: ['supplier_name'],
+    })
+    expect(mergedAfterResolve.fieldDrafts.supplier_name).toBe('Saved v1')
+    expect(mergedAfterResolve.fieldDrafts.document_number).toBe('INV-PRE-EXISTING')
   })
 })

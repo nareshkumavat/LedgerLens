@@ -1,6 +1,7 @@
 import { formatINR } from './labels'
 import type {
   EvidenceItem,
+  ExtractionOut,
   ExtractedField,
   Finding,
   ItemMatch,
@@ -247,4 +248,133 @@ export function formatLineFindingHint(finding: Finding): string | null {
 export function extractionHasConflicts(extraction: { fields: ExtractedField[]; line_items: LineItem[] }): boolean {
   if (conflictingFields(extraction.fields).length > 0) return true
   return extraction.line_items.some((item) => conflictingFieldKeys(item).length > 0 || hasFlag(item.validation_flags, 'correction_source_missing'))
+}
+
+export type FieldDrafts = Record<string, string>
+export type LineDrafts = Record<number, Record<string, string>>
+
+export function initialFieldInput(field: ExtractedField): string {
+  return field.corrected_value ?? field.normalised_value ?? field.raw_value ?? ''
+}
+
+export function initialLineInput(item: LineItem, key: LineKey): string {
+  return lineCorrected(item, key) ?? lineNorm(item, key) ?? lineRaw(item, key) ?? ''
+}
+
+export function editableLineKeys(documentType: string): LineKey[] {
+  return ['description', 'sku', quantityKeyForDocument(documentType), 'unit', 'unit_price', 'line_amount']
+}
+
+export function buildFieldDrafts(extraction: ExtractionOut): FieldDrafts {
+  const next: FieldDrafts = {}
+  for (const field of extraction.fields) next[field.field_name] = initialFieldInput(field)
+  return next
+}
+
+export function buildLineDrafts(extraction: ExtractionOut): LineDrafts {
+  const keys = editableLineKeys(extraction.document_type)
+  const next: LineDrafts = {}
+  for (const item of extraction.line_items) {
+    const row: Record<string, string> = {}
+    for (const key of keys) row[key] = initialLineInput(item, key)
+    next[item.id] = row
+  }
+  return next
+}
+
+export function getDirtyFields(extraction: ExtractionOut, fieldDrafts: FieldDrafts): ExtractedField[] {
+  return extraction.fields.filter(
+    (field) => (fieldDrafts[field.field_name] ?? initialFieldInput(field)) !== initialFieldInput(field),
+  )
+}
+
+export function getDirtyLines(extraction: ExtractionOut, lineDrafts: LineDrafts): { item: LineItem; key: LineKey }[] {
+  const keys = editableLineKeys(extraction.document_type)
+  const dirty: { item: LineItem; key: LineKey }[] = []
+  for (const item of extraction.line_items) {
+    const draft = lineDrafts[item.id] ?? {}
+    for (const key of keys) {
+      const current = draft[key] ?? initialLineInput(item, key)
+      if (current !== initialLineInput(item, key)) dirty.push({ item, key })
+    }
+  }
+  return dirty
+}
+
+export interface DraftMergeOptions {
+  nextExtraction: ExtractionOut
+  prevExtraction: ExtractionOut
+  currentFieldDrafts: FieldDrafts
+  currentLineDrafts: LineDrafts
+  sentFieldDrafts?: FieldDrafts
+  sentLineDrafts?: LineDrafts
+  savedFieldNames?: Iterable<string>
+  savedLineTargets?: Iterable<{ id: number; key: LineKey }>
+}
+
+/**
+ * Advance the persisted baseline to ``nextExtraction`` while preserving any
+ * newer user edit made either before or during an in-flight request.
+ */
+export function mergeDraftsAfterServerUpdate(options: DraftMergeOptions): {
+  fieldDrafts: FieldDrafts
+  lineDrafts: LineDrafts
+} {
+  const {
+    nextExtraction,
+    prevExtraction,
+    currentFieldDrafts,
+    currentLineDrafts,
+    sentFieldDrafts,
+    sentLineDrafts,
+    savedFieldNames,
+    savedLineTargets,
+  } = options
+
+  const savedFields = new Set(savedFieldNames ?? [])
+  const savedLines = new Set<string>()
+  for (const target of savedLineTargets ?? []) {
+    savedLines.add(`${target.id}:${target.key}`)
+  }
+
+  const prevFieldsByName = new Map(prevExtraction.fields.map((field) => [field.field_name, field]))
+  const prevLinesById = new Map(prevExtraction.line_items.map((item) => [item.id, item]))
+
+  const nextFieldDrafts: FieldDrafts = {}
+  for (const field of nextExtraction.fields) {
+    const name = field.field_name
+    const prevField = prevFieldsByName.get(name)
+    const prevValue = prevField ? initialFieldInput(prevField) : initialFieldInput(field)
+    const nextValue = initialFieldInput(field)
+    const current = currentFieldDrafts[name] ?? prevValue
+    if (savedFields.has(name)) {
+      const sent = sentFieldDrafts?.[name] ?? prevValue
+      nextFieldDrafts[name] = current !== sent ? current : nextValue
+    } else {
+      nextFieldDrafts[name] = current !== prevValue ? current : nextValue
+    }
+  }
+
+  const keys = editableLineKeys(nextExtraction.document_type)
+  const nextLineDrafts: LineDrafts = {}
+  for (const item of nextExtraction.line_items) {
+    const prevItem = prevLinesById.get(item.id)
+    const currentRow = currentLineDrafts[item.id] ?? {}
+    const sentRow = sentLineDrafts?.[item.id] ?? {}
+    const nextRow: Record<string, string> = {}
+    for (const key of keys) {
+      const prevValue = prevItem ? initialLineInput(prevItem, key) : initialLineInput(item, key)
+      const nextValue = initialLineInput(item, key)
+      const current = currentRow[key] ?? prevValue
+      if (savedLines.has(`${item.id}:${key}`)) {
+        const sent = sentRow[key] ?? prevValue
+        nextRow[key] = current !== sent ? current : nextValue
+      } else {
+        nextRow[key] = current !== prevValue ? current : nextValue
+      }
+    }
+    nextLineDrafts[item.id] = nextRow
+  }
+
+  return { fieldDrafts: nextFieldDrafts, lineDrafts: nextLineDrafts }
 }
