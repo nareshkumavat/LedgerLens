@@ -27,7 +27,9 @@ def _parse_report_run_id(artifact: str) -> int | None:
     if not raw.isascii() or not raw.isdigit():
         return None
     value = int(raw)
-    return value if value >= 1 else None
+    if value < 1 or str(value) != raw:
+        return None
+    return value
 
 
 def _latest_remaining(session: Session, source_event: AuditLog) -> tuple[bool, list[str]]:
@@ -83,22 +85,45 @@ def retry_pending_cleanups(
         checked += 1
         meta = event.after_value if isinstance(event.after_value, dict) else {}
         raw_key = meta.get("storage_key")
-        allowed_run_ids_raw = meta.get("affected_run_ids")
+        has_allowed_key = "affected_run_ids" in meta
+        allowed_run_ids_raw = meta.get("affected_run_ids") if has_allowed_key else None
         allowed_run_ids: set[int] = set()
+        allowed_run_ids_valid = False
         invalid_meta = False
 
-        if isinstance(allowed_run_ids_raw, list):
+        needs_key = any(item in ("original_file", "derived_pages") for item in remaining_list)
+        needs_report_auth = any(
+            item not in ("original_file", "derived_pages") for item in remaining_list
+        )
+
+        # Deduplicate artifacts while flagging duplicates as invalid metadata.
+        seen_artifacts: set[str] = set()
+        unique_remaining: list[str] = []
+        for artifact in remaining_list:
+            if artifact in seen_artifacts:
+                invalid_meta = True
+                continue
+            seen_artifacts.add(artifact)
+            unique_remaining.append(artifact)
+
+        # Strictly validate affected_run_ids whenever present or needed for reports.
+        if has_allowed_key and isinstance(allowed_run_ids_raw, list):
+            all_valid_ints = True
             for rid in allowed_run_ids_raw:
                 if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
-                    invalid_meta = True
+                    all_valid_ints = False
                 else:
                     allowed_run_ids.add(rid)
-        elif allowed_run_ids_raw is not None:
+            if all_valid_ints:
+                allowed_run_ids_valid = True
+            else:
+                invalid_meta = True
+                allowed_run_ids.clear()
+        elif has_allowed_key or needs_report_auth:
             invalid_meta = True
 
         # Validate opaque storage_key before touching disk for file/page artifacts.
         valid_key: str | None = None
-        needs_key = any(item in ("original_file", "derived_pages") for item in remaining_list)
         if needs_key:
             try:
                 valid_key = validate_storage_key(raw_key)
@@ -109,7 +134,7 @@ def retry_pending_cleanups(
         rejected: list[str] = []
         cleared: list[str] = []
 
-        for artifact in remaining_list:
+        for artifact in unique_remaining:
             if artifact == "original_file":
                 if valid_key is None:
                     rejected.append(artifact)
@@ -132,7 +157,8 @@ def retry_pending_cleanups(
                     still_failed.append(artifact)
             else:
                 run_id = _parse_report_run_id(artifact)
-                if run_id is None or (allowed_run_ids_raw is not None and run_id not in allowed_run_ids):
+                # Fail closed: report artifacts require an explicit valid allow-list.
+                if run_id is None or not allowed_run_ids_valid or run_id not in allowed_run_ids:
                     rejected.append(artifact)
                     still_failed.append(artifact)
                     continue

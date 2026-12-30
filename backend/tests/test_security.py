@@ -1199,3 +1199,169 @@ def test_settings_from_env_defaults_and_valid_custom_values(monkeypatch) -> None
     custom = Settings.from_env()
     assert custom.max_image_pixels == 12_000_000
     assert custom.max_pdf_page_points == 1800.5
+
+
+@pytest.mark.parametrize(
+    "bad_meta,use_report_artifact",
+    [
+        ({}, "target"),                                       # affected_run_ids missing
+        ({"affected_run_ids": None}, "target"),               # affected_run_ids is None
+        ({"affected_run_ids": "1"}, "target"),                # string instead of list
+        ({"affected_run_ids": ["1"]}, "target"),              # list containing string
+        ({"affected_run_ids": [True]}, "target"),             # list containing bool
+        ({"affected_run_ids": [1.0]}, "target"),              # list containing float
+        ({"affected_run_ids": [None]}, "target"),             # list containing None
+        ({"affected_run_ids": [0]}, "target"),                # non-positive int
+        ({"affected_run_ids": [-1]}, "target"),               # negative int
+        ({"affected_run_ids": []}, "target"),                 # empty allow-list
+        ({"affected_run_ids": [999]}, "target"),              # run ID not in allow-list
+        ({"affected_run_ids": [1]}, "cached_report_run_abc"), # malformed artifact name
+        ({"affected_run_ids": [1]}, "cached_report_run_01"),  # leading-zero artifact name
+        ({"affected_run_ids": [1]}, "cached_report_run_../1"),# traversal artifact name
+    ],
+)
+def test_cleanup_pending_fails_closed_on_invalid_affected_run_ids(
+    client: TestClient, settings: Settings, app, bad_meta: dict, use_report_artifact: str
+) -> None:
+    from app.services import cleanup
+
+    po = upload_and_process(client, 1, "po")
+    grn = upload_and_process(client, 1, "grn")
+    inv = upload_and_process(client, 1, "invoice")
+    tx_id = client.post(
+        "/api/transactions",
+        json={"po_document_id": po, "grn_document_id": grn, "invoice_document_id": inv},
+    ).json()["id"]
+    run_id = client.post(f"/api/transactions/{tx_id}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_id}").status_code == 200
+    target_report = report_path(settings, run_id)
+    assert target_report.is_file()
+
+    artifact = f"cached_report_run_{run_id}" if use_report_artifact == "target" else use_report_artifact
+    after_payload = {
+        "document_id": 777777,
+        "storage_key": "0" * 32 + ".pdf",
+        "failed_artifacts": [artifact],
+        **bad_meta,
+    }
+    with app.state.session_factory() as sess:
+        sess.add(
+            AuditLog(
+                entity="document",
+                entity_id="777777",
+                action="document_cleanup_incomplete",
+                after_value=after_payload,
+            )
+        )
+        sess.commit()
+
+        # First run must fail closed: report preserved, no completion audit event.
+        s1 = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+        assert s1["invalid_records"] == 1
+        assert s1["still_pending"] == 1
+        assert s1["completed"] == 0
+        assert target_report.is_file()
+        assert (
+            sess.query(AuditLog)
+            .filter_by(entity="document", entity_id="777777", action="document_cleanup_completed")
+            .count()
+            == 0
+        )
+
+        # Second run must remain fail-closed and still preserve the report.
+        s2 = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+        assert s2["invalid_records"] == 1
+        assert s2["still_pending"] == 1
+        assert s2["completed"] == 0
+        assert target_report.is_file()
+
+
+def test_cleanup_pending_deletes_only_explicitly_authorized_reports(
+    client: TestClient, settings: Settings, app
+) -> None:
+    from app.services import cleanup
+
+    po = upload_and_process(client, 7, "po")
+    grn = upload_and_process(client, 7, "grn")
+    inv = upload_and_process(client, 7, "invoice")
+    tx_id = client.post(
+        "/api/transactions",
+        json={"po_document_id": po, "grn_document_id": grn, "invoice_document_id": inv},
+    ).json()["id"]
+    run_a = client.post(f"/api/transactions/{tx_id}/reconcile").json()["run_id"]
+    run_b = client.post(f"/api/transactions/{tx_id}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_a}").status_code == 200
+    assert client.get(f"/api/reports/{run_b}").status_code == 200
+
+    # Create an unrelated report that must remain untouched.
+    keep_po = upload_and_process(client, 1, "po")
+    keep_grn = upload_and_process(client, 1, "grn")
+    keep_inv = upload_and_process(client, 1, "invoice")
+    keep_tx = client.post(
+        "/api/transactions",
+        json={"po_document_id": keep_po, "grn_document_id": keep_grn, "invoice_document_id": keep_inv},
+    ).json()["id"]
+    keep_run = client.post(f"/api/transactions/{keep_tx}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{keep_run}").status_code == 200
+
+    path_a = report_path(settings, run_a)
+    path_b = report_path(settings, run_b)
+    path_keep = report_path(settings, keep_run)
+    assert path_a.is_file() and path_b.is_file() and path_keep.is_file()
+
+    # Record authorizes run_a and run_b, and tries to smuggle keep_run in failed_artifacts.
+    with app.state.session_factory() as sess:
+        sess.add(
+            AuditLog(
+                entity="document",
+                entity_id="555555",
+                action="document_cleanup_incomplete",
+                after_value={
+                    "document_id": 555555,
+                    "storage_key": "0" * 32 + ".pdf",
+                    "affected_run_ids": [run_a, run_b],
+                    "failed_artifacts": [
+                        f"cached_report_run_{run_a}",
+                        f"cached_report_run_{run_b}",
+                        f"cached_report_run_{keep_run}",
+                    ],
+                },
+            )
+        )
+        sess.commit()
+        summary = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+    assert summary == {"checked": 1, "completed": 0, "still_pending": 1, "invalid_records": 1}
+    assert not path_a.exists()
+    assert not path_b.exists()
+    assert path_keep.is_file()
+
+    # Valid fully authorized record completes cleanly and deletes authorized report.
+    run_c = client.post(f"/api/transactions/{tx_id}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_c}").status_code == 200
+    path_c = report_path(settings, run_c)
+    assert path_c.is_file()
+    with app.state.session_factory() as sess:
+        sess.add(
+            AuditLog(
+                entity="document",
+                entity_id="555556",
+                action="document_cleanup_incomplete",
+                after_value={
+                    "document_id": 555556,
+                    "storage_key": "0" * 32 + ".pdf",
+                    "affected_run_ids": [run_c],
+                    "failed_artifacts": [f"cached_report_run_{run_c}"],
+                },
+            )
+        )
+        sess.commit()
+        ok_summary = cleanup.retry_pending_cleanups(sess, settings, app.state.storage)
+        done_count = (
+            sess.query(AuditLog)
+            .filter_by(entity="document", entity_id="555556", action="document_cleanup_completed")
+            .count()
+        )
+    assert ok_summary["completed"] == 1
+    assert not path_c.exists()
+    assert path_keep.is_file()
+    assert done_count == 1
