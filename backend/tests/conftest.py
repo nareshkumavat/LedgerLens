@@ -108,6 +108,8 @@ def client_factory(tmp_path):
         counter["n"] += 1
         overrides.setdefault("data_dir", tmp_path / f"data_{counter['n']}")
         overrides.setdefault("frontend_dist", tmp_path / "no_frontend")
+        overrides.setdefault("allow_test_client", True)
+        overrides.setdefault("require_origin_for_mutations", False)
         settings = Settings(**overrides)
         app = create_app(settings)
         client = stack.enter_context(TestClient(app))

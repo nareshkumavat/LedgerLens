@@ -10,28 +10,48 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 TWO_PLACES = Decimal("0.01")
 MAX_ABS_DECIMAL = Decimal("1e15")
+_CURRENCY_PREFIX_RE = re.compile(r"^(?:INR|Rs\.?|₹)\s*", re.IGNORECASE)
+_STRICT_NUMBER_RE = re.compile(
+    r"^[+-]?(?:"
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"          # western grouping: 1,234,567.89
+    r"|\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?"   # Indian grouping: 1,25,000.00
+    r"|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"       # plain or scientific ASCII decimal
+    r"|\.\d+(?:[eE][+-]?\d+)?"               # leading-dot decimal: .5
+    r")$",
+    re.ASCII,
+)
 _MONEY_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{2,3})*|\d+)(?:\.\d+)?$")
 
 
 def parse_decimal(value, field: str = "value") -> Decimal:
-    """Convert a decimal string to Decimal. Reject floats, NaN/Inf, extremes and bad text."""
+    """Convert a decimal string to Decimal. Reject floats, NaN/Inf, malformed grouping and extremes."""
     if isinstance(value, float):
         raise ValueError(f"{field} must not be a binary float.")
     if value is None or isinstance(value, bool):
         raise ValueError(f"{field} is missing.")
-    text = str(value).strip().replace(",", "").replace("%", "").strip()
-    if not text:
-        raise ValueError(f"{field} is empty.")
-    try:
-        number = Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field} is not a valid decimal value.") from exc
+    if isinstance(value, Decimal):
+        number = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            raise ValueError(f"{field} is empty.")
+        raw = _CURRENCY_PREFIX_RE.sub("", raw).strip()
+        # Allow at most one trailing '%' (reject repeated signs like '10%%%').
+        if raw.endswith("%"):
+            raw = raw[:-1].strip()
+        if not raw or not _STRICT_NUMBER_RE.fullmatch(raw):
+            raise ValueError(f"{field} is not a valid decimal value.")
+        text = raw.replace(",", "")
+        try:
+            number = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError(f"{field} is not a valid decimal value.") from exc
     if not number.is_finite():
         raise ValueError(f"{field} must be a finite decimal value.")
     if abs(number) > MAX_ABS_DECIMAL:
         raise ValueError(f"{field} exceeds the supported numeric range.")
     exp = number.as_tuple().exponent
-    if isinstance(exp, int) and number != 0 and (exp < -100 or exp > 15):
+    if isinstance(exp, int) and (exp < -100 or exp > 15):
         raise ValueError(f"{field} has an unsupported decimal exponent.")
     return number
 

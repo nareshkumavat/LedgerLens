@@ -4,6 +4,7 @@ The original filename, browser MIME type and extension are never trusted on thei
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,9 @@ from app.errors import AppError
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PDF_SIGNATURE = b"%PDF-"
 JPEG_SIGNATURE = b"\xff\xd8\xff"
+_JPEG_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+)
 
 
 @dataclass
@@ -65,7 +69,12 @@ def _validate_pdf(data: bytes, settings: Settings) -> tuple[int, str]:
         for index in range(page_count):
             page = doc[index]
             rect = page.rect  # forces page loading; a broken page raises here
-            if rect.width <= 0 or rect.height <= 0:
+            if (
+                not math.isfinite(rect.width)
+                or not math.isfinite(rect.height)
+                or rect.width <= 0
+                or rect.height <= 0
+            ):
                 raise AppError(400, "corrupted_pdf", "The PDF file contains a page with invalid dimensions.")
             if rect.width > settings.max_pdf_page_points or rect.height > settings.max_pdf_page_points:
                 raise AppError(
@@ -84,30 +93,29 @@ def _validate_pdf(data: bytes, settings: Settings) -> tuple[int, str]:
         doc.close()
 
 
-def _validate_png(data: bytes, settings: Settings) -> None:
-    if len(data) < 33 or data[12:16] != b"IHDR":
+def read_png_dimensions(data: bytes) -> tuple[int, int]:
+    """Read (width, height) from PNG IHDR header without decoding pixel data."""
+    if not data.startswith(PNG_SIGNATURE) or len(data) < 33 or data[12:16] != b"IHDR":
         raise AppError(400, "corrupted_image", "The PNG file is damaged or cannot be read.")
     width = int.from_bytes(data[16:20], "big")
     height = int.from_bytes(data[20:24], "big")
     if width <= 0 or height <= 0:
         raise AppError(400, "corrupted_image", "The PNG file has invalid dimensions.")
-    if width * height > settings.max_image_pixels:
-        raise AppError(
-            400,
-            "image_too_large",
-            f"The image dimensions exceed the maximum allowed size ({settings.max_image_pixels:,} pixels).",
-        )
-    if data.rfind(b"IEND") < 0:
-        raise AppError(400, "corrupted_image", "The PNG file is incomplete or damaged.")
+    return width, height
 
 
-def _validate_jpeg(data: bytes, settings: Settings) -> None:
-    """Check JPEG marker structure and read the frame size."""
+def read_jpeg_dimensions(data: bytes, *, max_pixels: int | None = None) -> tuple[int, int]:
+    """Read (width, height) from JPEG SOF marker without decoding pixel data.
+
+    Validates every Start-of-Frame marker encountered before SOS and rejects
+    multiple SOF headers so crafted multi-SOF files cannot bypass pixel caps.
+    Single-frame progressive JPEGs (SOF2) are accepted normally.
+    """
     if not data.startswith(JPEG_SIGNATURE) or not data.rstrip().endswith(b"\xff\xd9"):
         raise AppError(400, "corrupted_image", "The JPEG file is damaged or cannot be read.")
     length = len(data)
     index = 2
-    width = height = 0
+    frames: list[tuple[int, int]] = []
     try:
         while index < length:
             if data[index] != 0xFF:
@@ -127,22 +135,47 @@ def _validate_jpeg(data: bytes, settings: Settings) -> None:
             segment_length = int.from_bytes(data[index : index + 2], "big")
             if segment_length < 2 or index + segment_length > length:
                 raise ValueError("bad segment length")
-            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if marker in _JPEG_SOF_MARKERS:
                 if segment_length < 7:
                     raise ValueError("bad frame header")
-                height = int.from_bytes(data[index + 3 : index + 5], "big")
-                width = int.from_bytes(data[index + 5 : index + 7], "big")
+                frame_height = int.from_bytes(data[index + 3 : index + 5], "big")
+                frame_width = int.from_bytes(data[index + 5 : index + 7], "big")
+                if frame_width <= 0 or frame_height <= 0:
+                    raise AppError(400, "corrupted_image", "The JPEG file has invalid dimensions.")
+                if max_pixels is not None and frame_width * frame_height > max_pixels:
+                    raise AppError(
+                        400,
+                        "image_too_large",
+                        f"The image dimensions exceed the maximum allowed size ({max_pixels:,} pixels).",
+                    )
+                frames.append((frame_width, frame_height))
             index += segment_length
+    except AppError:
+        raise
     except (ValueError, IndexError) as exc:
         raise AppError(400, "corrupted_image", "The JPEG file is damaged or cannot be read.") from exc
-    if width <= 0 or height <= 0:
+    if not frames:
         raise AppError(400, "corrupted_image", "The JPEG file has invalid dimensions.")
+    if len(frames) > 1:
+        raise AppError(400, "corrupted_image", "JPEG files with multiple frame headers are not supported.")
+    return frames[0]
+
+
+def _validate_png(data: bytes, settings: Settings) -> None:
+    width, height = read_png_dimensions(data)
     if width * height > settings.max_image_pixels:
         raise AppError(
             400,
             "image_too_large",
             f"The image dimensions exceed the maximum allowed size ({settings.max_image_pixels:,} pixels).",
         )
+    if data.rfind(b"IEND") < 0:
+        raise AppError(400, "corrupted_image", "The PNG file is incomplete or damaged.")
+
+
+def _validate_jpeg(data: bytes, settings: Settings) -> None:
+    """Check JPEG marker structure and enforce the pixel cap on every frame header."""
+    read_jpeg_dimensions(data, max_pixels=settings.max_image_pixels)
 
 
 def validate_upload(filename: str | None, data: bytes, settings: Settings) -> ValidationResult:

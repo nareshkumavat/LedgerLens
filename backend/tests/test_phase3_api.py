@@ -261,6 +261,7 @@ def test_frontend_dist_is_served_with_spa_fallback_and_api_404_kept(tmp_path):
         data_dir=tmp_path / "data",
         frontend_dist=dist,
         app_name="InvoiceCheck Demo",
+        allow_test_client=True,
     )
     app = create_app(settings)
     with TestClient(app) as client:

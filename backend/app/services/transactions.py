@@ -65,10 +65,27 @@ def normalize_tolerance_settings(raw: dict | None) -> dict[str, str]:
     result = {"quantity_tolerance": "0", "price_tolerance": "0"}
     if not raw:
         return result
+    if not isinstance(raw, dict):
+        raise AppError(422, "invalid_tolerance", "Tolerance settings must be an object.")
+    if len(raw) > len(TOLERANCE_KEYS):
+        raise AppError(422, "invalid_tolerance", "Too many tolerance setting keys.")
+    unknown_keys = sorted(str(key) for key in raw.keys() if key not in TOLERANCE_KEYS)
+    if unknown_keys:
+        raise AppError(
+            422,
+            "invalid_tolerance",
+            f"Unknown tolerance setting key(s): {', '.join(unknown_keys)}.",
+        )
     for key in TOLERANCE_KEYS:
         if key not in raw:
             continue
         value = raw[key]
+        if not isinstance(value, str) or len(value) > 32:
+            raise AppError(
+                422,
+                "invalid_tolerance",
+                f"Tolerance for '{key}' must be a string up to 32 characters.",
+            )
         try:
             number = parse_decimal(value, key)
         except ValueError as exc:

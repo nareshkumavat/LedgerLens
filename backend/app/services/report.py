@@ -637,6 +637,38 @@ def _build_pdf(result, run: ReconciliationRun, transaction: Transaction, doc_map
     return buffer.getvalue()
 
 
+_RUN_LOCKS_GUARD = None
+_RUN_LOCKS: dict[int, object] = {}
+
+
+def _get_run_lock(run_id: int):
+    import threading
+
+    global _RUN_LOCKS_GUARD
+    if _RUN_LOCKS_GUARD is None:
+        _RUN_LOCKS_GUARD = threading.Lock()
+    with _RUN_LOCKS_GUARD:
+        lock = _RUN_LOCKS.get(run_id)
+        if lock is None:
+            lock = threading.Lock()
+            _RUN_LOCKS[run_id] = lock
+        return lock
+
+
+def acquire_run_locks(run_ids: list[int] | set[int] | tuple[int, ...]):
+    """Acquire locks for one or more runs in ascending ID order to avoid deadlocks."""
+    from contextlib import ExitStack, contextmanager
+
+    @contextmanager
+    def _ctx():
+        with ExitStack() as stack:
+            for rid in sorted({int(r) for r in run_ids}):
+                stack.enter_context(_get_run_lock(rid))
+            yield
+
+    return _ctx()
+
+
 def report_filename(settings: Settings, run_id: int) -> str:
     raw = f"{settings.app_name.lower()}-report-run-{int(run_id)}.pdf"
     return "".join(ch for ch in raw if ch.isalnum() or ch in "-_.")
@@ -670,36 +702,37 @@ def generate_report_pdf(
     """Generate the PDF for a saved run, store it locally and write an audit event."""
     from app.services.storage import atomic_write_bytes
 
-    run = session.get(ReconciliationRun, run_id)
-    if run is None:
-        raise AppError(404, "reconciliation_run_not_found", "Reconciliation run not found.")
-    transaction = session.get(Transaction, run.transaction_id)
-    if transaction is None:
-        raise AppError(404, "transaction_not_found", "Transaction not found.")
+    with _get_run_lock(int(run_id)):
+        run = session.get(ReconciliationRun, run_id)
+        if run is None:
+            raise AppError(404, "reconciliation_run_not_found", "Reconciliation run not found.")
+        transaction = session.get(Transaction, run.transaction_id)
+        if transaction is None:
+            raise AppError(404, "transaction_not_found", "Transaction not found.")
 
-    result = build_result_out(session, settings, transaction, run)
-    doc_map, _missing = source_doc_map(session, list(run.findings))
-    for linked in transaction.documents:
-        doc_map[linked.id] = linked
+        result = build_result_out(session, settings, transaction, run)
+        doc_map, _missing = source_doc_map(session, list(run.findings))
+        for linked in transaction.documents:
+            doc_map[linked.id] = linked
 
-    pdf = _build_pdf(result, run, transaction, doc_map, settings)
-    filename = report_filename(settings, run.id)
-    path = report_path(settings, run.id)
-    atomic_write_bytes(path, pdf)
+        pdf = _build_pdf(result, run, transaction, doc_map, settings)
+        filename = report_filename(settings, run.id)
+        path = report_path(settings, run.id)
+        atomic_write_bytes(path, pdf)
 
-    record_audit(
-        session,
-        "reconciliation_run",
-        str(run.id),
-        "report_generated",
-        after={
-            "transaction_id": transaction.id,
-            "run_id": run.id,
-            "findings": len(result.findings),
-            "ruleset_version": result.ruleset_version,
-            "extractor_version": result.extractor_version,
-        },
-        actor=settings.actor,
-    )
-    session.commit()
-    return pdf, filename
+        record_audit(
+            session,
+            "reconciliation_run",
+            str(run.id),
+            "report_generated",
+            after={
+                "transaction_id": transaction.id,
+                "run_id": run.id,
+                "findings": len(result.findings),
+                "ruleset_version": result.ruleset_version,
+                "extractor_version": result.extractor_version,
+            },
+            actor=settings.actor,
+        )
+        session.commit()
+        return pdf, filename

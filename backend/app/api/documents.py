@@ -59,6 +59,9 @@ router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 QUANTITY_KEYS = ("quantity", "ordered_qty", "received_qty", "accepted_qty", "rejected_qty")
 MONEY_KEYS = ("unit_price", "line_amount")
+NUMERIC_HEADER_FIELDS = frozenset(
+    {"taxable_subtotal", "cgst", "sgst", "igst", "stated_total", "other_charges", "discounts"}
+)
 
 
 def _get_document(db: Session, document_id: int) -> Document:
@@ -302,24 +305,27 @@ def get_document_page(
     doc = _get_document(db, document_id)
     if page_number < 1:
         raise AppError(404, "page_not_found", "Page numbers start at 1.")
-    try:
-        data = storage.read(doc.storage_key)
-    except (FileNotFoundError, ValueError) as exc:
-        raise AppError(404, "file_not_found", "The stored file is not available.") from exc
-
     if doc.media_type == "application/pdf":
-        from app.services.storage import atomic_write_bytes
+        from app.services.storage import atomic_write_bytes, ensure_contained
 
         try:
             cache = page_cache_path(settings, doc.storage_key, page_number)
         except ValueError as exc:
             raise AppError(404, "file_not_found", "The stored file is not available.") from exc
         if cache.is_file():
-            # Read dimensions from the cached render via PyMuPDF.
-            png = cache.read_bytes()
-            info = _page_info_from_pdf(data, page_number)
+            try:
+                safe_cache = ensure_contained(settings.pages_dir, cache)
+                png = safe_cache.read_bytes()
+                orig_path = storage.path_for(doc.storage_key)
+            except (FileNotFoundError, ValueError) as exc:
+                raise AppError(404, "file_not_found", "The stored file is not available.") from exc
+            info = _page_info_from_pdf_path(orig_path, page_number, settings.max_pdf_page_points)
             info["image_width"], info["image_height"] = _png_dimensions(png)
         else:
+            try:
+                data = storage.read(doc.storage_key)
+            except (FileNotFoundError, ValueError) as exc:
+                raise AppError(404, "file_not_found", "The stored file is not available.") from exc
             png, info = render_pdf_page(
                 data,
                 page_number,
@@ -332,6 +338,10 @@ def get_document_page(
                 pass
         media_type = "image/png"
     else:
+        try:
+            data = storage.read(doc.storage_key)
+        except (FileNotFoundError, ValueError) as exc:
+            raise AppError(404, "file_not_found", "The stored file is not available.") from exc
         info = image_page_info(
             data,
             doc.media_type,
@@ -358,14 +368,28 @@ def get_document_page(
     )
 
 
-def _page_info_from_pdf(data: bytes, page_number: int) -> dict:
+def _page_info_from_pdf_path(path: Path, page_number: int, max_page_points: float) -> dict:
+    import math
     import pymupdf
 
-    doc = pymupdf.open(stream=data, filetype="pdf")
+    doc = pymupdf.open(filename=str(path), filetype="pdf")
     try:
         if page_number > doc.page_count:
             raise AppError(404, "page_not_found", "The requested page does not exist.")
         rect = doc[page_number - 1].rect
+        if (
+            not math.isfinite(rect.width)
+            or not math.isfinite(rect.height)
+            or rect.width <= 0
+            or rect.height <= 0
+        ):
+            raise AppError(400, "corrupted_pdf", "The PDF page has invalid dimensions.")
+        if rect.width > max_page_points or rect.height > max_page_points:
+            raise AppError(
+                400,
+                "pdf_page_too_large",
+                "The PDF page dimensions exceed the maximum supported size for rendering.",
+            )
         return {
             "page": page_number,
             "page_count": doc.page_count,
@@ -592,7 +616,18 @@ def correct_extraction(
         new_value = None
         if correction.corrected_value is not None:
             stripped = correction.corrected_value.strip()
-            new_value = stripped if stripped != "" else None
+            if stripped != "":
+                if correction.field_name in NUMERIC_HEADER_FIELDS:
+                    try:
+                        new_value = normalize_money(stripped, correction.field_name)
+                    except ValueError as exc:
+                        raise AppError(
+                            422,
+                            "invalid_correction",
+                            f"Invalid correction for '{correction.field_name}': {exc}",
+                        ) from exc
+                else:
+                    new_value = stripped
         old_value = item.corrected_value
         if new_value == old_value:
             continue
@@ -695,7 +730,22 @@ def delete_document_route(
         )
     settings: Settings = request.app.state.settings
     storage: Storage = request.app.state.storage
-    deleted = delete_document(db, settings, storage, document_id, reason=reason)
+    cleanup_errors: list[str] = []
+    deleted = delete_document(
+        db,
+        settings,
+        storage,
+        document_id,
+        reason=reason,
+        cleanup_errors=cleanup_errors,
+    )
     if not deleted:
         raise AppError(404, "document_not_found", "Document not found.")
+    if cleanup_errors:
+        raise AppError(
+            500,
+            "cleanup_incomplete",
+            "The document record was removed, but some local files could not be deleted "
+            f"({', '.join(cleanup_errors)}). Close any open viewer and check local storage.",
+        )
     return Response(status_code=204)

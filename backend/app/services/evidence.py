@@ -7,6 +7,7 @@ can map PDF coordinates to image pixels without guessing.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pymupdf
@@ -14,6 +15,7 @@ import pymupdf
 from app.config import DEFAULT_MAX_IMAGE_PIXELS, DEFAULT_MAX_PDF_PAGE_POINTS, Settings
 from app.errors import AppError
 from app.services.storage import ensure_contained, validate_storage_key
+from app.services.validate import read_jpeg_dimensions, read_png_dimensions
 
 RENDER_SCALE = 2.0
 
@@ -35,6 +37,15 @@ def _image_dimensions(
     *,
     max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
 ) -> tuple[int, int]:
+    # Enforce header-level pixel caps BEFORE decoding pixel buffers via Pixmap(data).
+    if media_type == "image/png":
+        header_width, header_height = read_png_dimensions(data)
+    elif media_type in ("image/jpeg", "image/jpg"):
+        header_width, header_height = read_jpeg_dimensions(data, max_pixels=max_pixels)
+    else:
+        raise AppError(400, "unsupported_file_type", "Only PNG and JPEG images are supported.")
+    _check_pixel_cap(header_width, header_height, max_pixels)
+
     try:
         pix = pymupdf.Pixmap(data)
         width, height = int(pix.width), int(pix.height)
@@ -78,7 +89,12 @@ def render_pdf_page(
             )
         page = doc[page_number - 1]
         rect = page.rect
-        if rect.width <= 0 or rect.height <= 0:
+        if (
+            not math.isfinite(rect.width)
+            or not math.isfinite(rect.height)
+            or rect.width <= 0
+            or rect.height <= 0
+        ):
             raise AppError(400, "corrupted_pdf", "The PDF page has invalid dimensions.")
         if rect.width > max_page_points or rect.height > max_page_points:
             raise AppError(

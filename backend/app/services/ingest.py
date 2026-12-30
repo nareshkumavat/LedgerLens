@@ -323,6 +323,17 @@ def process_document(
     storage: Storage,
     document_id: int,
 ) -> dict:
+    """Process one stored document while serialized against concurrent deletion."""
+    with _get_document_lock(int(document_id)):
+        return _process_document_locked(session, settings, storage, document_id)
+
+
+def _process_document_locked(
+    session: Session,
+    settings: Settings,
+    storage: Storage,
+    document_id: int,
+) -> dict:
     """Process one stored document: native text, classification and extraction.
 
     Uses the caller's database session. Returns a small outcome dictionary.
@@ -699,6 +710,21 @@ def document_reconciliation_status(session: Session, doc: Document) -> str | Non
     return transaction.status if transaction is not None else None
 
 
+import threading
+
+_DOC_LOCKS_GUARD = threading.Lock()
+_DOC_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_document_lock(document_id: int) -> threading.Lock:
+    with _DOC_LOCKS_GUARD:
+        lock = _DOC_LOCKS.get(document_id)
+        if lock is None:
+            lock = threading.Lock()
+            _DOC_LOCKS[document_id] = lock
+        return lock
+
+
 def delete_document(
     session: Session,
     settings: Settings,
@@ -706,101 +732,134 @@ def delete_document(
     document_id: int,
     *,
     reason: str | None = None,
+    cleanup_errors: list[str] | None = None,
 ) -> bool:
     """Delete a document and its application-managed data.
 
-    Removes the original file, derived page images, extraction rows, jobs and
-    earlier audit rows that may hold extracted content. Writes one deletion audit
-    event with non-sensitive metadata only. A missing file is handled gracefully.
+    Removes the original file, derived page images, cached PDF reports for linked
+    reconciliation runs, extraction rows, jobs and earlier audit rows that may hold
+    extracted content. Writes one deletion audit event with non-sensitive metadata
+    only. Coordinates with concurrent report generation via per-run locks and
+    records a non-sensitive audit entry if any disk cleanup fails.
     """
-    doc = session.get(Document, document_id)
-    if doc is None:
-        return False
+    from app.models import ReconciliationRun, Transaction
+    from app.services.report import acquire_run_locks, remove_cached_report_for_run
+    from app.services.transactions import missing_document_types
 
-    storage_key = doc.storage_key
-    linked_transaction_id = doc.transaction_id
-    field_ids = [str(item.id) for item in doc.extracted_fields]
-    line_ids = [str(item.id) for item in doc.line_items]
-    audit_metadata = {
-        "document_type": doc.document_type,
-        "media_type": doc.media_type,
-        "size_bytes": doc.size_bytes,
-        "page_count": doc.page_count,
-        "extracted_fields_removed": len(field_ids),
-        "line_items_removed": len(line_ids),
-    }
+    with _get_document_lock(int(document_id)):
+        doc = session.get(Document, document_id)
+        if doc is None:
+            return False
 
-    # Earlier audit rows can hold extracted field values; remove them with the document.
-    conditions = [
-        and_(AuditLog.entity == "document", AuditLog.entity_id == str(doc.id)),
-        and_(AuditLog.entity == "line_item", AuditLog.entity_id.in_(line_ids)),
-    ]
-    field_conditions = [
-        and_(AuditLog.entity == "extracted_field", AuditLog.entity_id.in_(field_ids)),
-    ]
-    if field_ids:
-        conditions.extend(field_conditions)
-    session.execute(delete(AuditLog).where(or_(*conditions)))
-    session.execute(
-        delete(Job).where(Job.target_type == "document", Job.target_id == doc.id)
-    )
+        linked_transaction_id = doc.transaction_id
+        affected_run_ids: list[int] = []
+        if linked_transaction_id is not None:
+            affected_run_ids = list(
+                session.scalars(
+                    select(ReconciliationRun.id).where(
+                        ReconciliationRun.transaction_id == linked_transaction_id
+                    )
+                ).all()
+            )
 
-    session.delete(doc)
-    session.flush()
-    record_audit(
-        session,
-        "document",
-        str(document_id),
-        "document_deleted",
-        before=audit_metadata,
-        after=None,
-        reason=reason,
-        actor=settings.actor,
-    )
+        # Lock ordering is always: document_lock -> sorted run_locks.
+        with acquire_run_locks(affected_run_ids):
+            storage_key = doc.storage_key
+            field_ids = [str(item.id) for item in doc.extracted_fields]
+            line_ids = [str(item.id) for item in doc.line_items]
+            audit_metadata = {
+                "document_type": doc.document_type,
+                "media_type": doc.media_type,
+                "size_bytes": doc.size_bytes,
+                "page_count": doc.page_count,
+                "extracted_fields_removed": len(field_ids),
+                "line_items_removed": len(line_ids),
+            }
 
-    # A deleted linked document leaves the transaction incomplete. Earlier runs
-    # and findings stay for history, but their source evidence is now unavailable.
-    affected_run_ids: list[int] = []
-    if linked_transaction_id is not None:
-        from app.models import ReconciliationRun, Transaction
-        from app.services.transactions import missing_document_types
-
-        affected_run_ids = list(
-            session.scalars(
-                select(ReconciliationRun.id).where(
-                    ReconciliationRun.transaction_id == linked_transaction_id
+            # Earlier audit rows can hold extracted field values; remove them with the document.
+            conditions = [
+                and_(AuditLog.entity == "document", AuditLog.entity_id == str(doc.id)),
+            ]
+            if line_ids:
+                conditions.append(
+                    and_(AuditLog.entity == "line_item", AuditLog.entity_id.in_(line_ids))
                 )
-            ).all()
-        )
-        transaction = session.get(Transaction, linked_transaction_id)
-        if transaction is not None:
-            session.expire(transaction, ["documents"])
-            old_status = transaction.status
-            transaction.status = "Incomplete"
-            transaction.updated_at = utcnow()
-            missing_roles = missing_document_types(transaction)
+            if field_ids:
+                conditions.append(
+                    and_(AuditLog.entity == "extracted_field", AuditLog.entity_id.in_(field_ids))
+                )
+            session.execute(delete(AuditLog).where(or_(*conditions)))
+            session.execute(
+                delete(Job).where(Job.target_type == "document", Job.target_id == doc.id)
+            )
+
+            session.delete(doc)
             session.flush()
             record_audit(
                 session,
-                "transaction",
-                str(transaction.id),
-                "transaction_document_deleted",
-                before={"status": old_status},
-                after={
-                    "status": "Incomplete",
-                    "deleted_document_id": document_id,
-                    "missing_document_types": missing_roles,
-                },
+                "document",
+                str(document_id),
+                "document_deleted",
+                before=audit_metadata,
+                after=None,
                 reason=reason,
                 actor=settings.actor,
             )
-    session.commit()
 
-    storage.delete(storage_key)
-    storage.delete_derived_pages(storage_key)
-    if affected_run_ids:
-        from app.services.report import remove_cached_report_for_run
+            # A deleted linked document leaves the transaction incomplete. Earlier runs
+            # and findings stay for history, but their source evidence is now unavailable.
+            if linked_transaction_id is not None:
+                transaction = session.get(Transaction, linked_transaction_id)
+                if transaction is not None:
+                    session.expire(transaction, ["documents"])
+                    old_status = transaction.status
+                    transaction.status = "Incomplete"
+                    transaction.updated_at = utcnow()
+                    missing_roles = missing_document_types(transaction)
+                    session.flush()
+                    record_audit(
+                        session,
+                        "transaction",
+                        str(transaction.id),
+                        "transaction_document_deleted",
+                        before={"status": old_status},
+                        after={
+                            "status": "Incomplete",
+                            "deleted_document_id": document_id,
+                            "missing_document_types": missing_roles,
+                        },
+                        reason=reason,
+                        actor=settings.actor,
+                    )
+            session.commit()
 
-        for run_id in affected_run_ids:
-            remove_cached_report_for_run(settings, run_id)
+            # Isolate each independent cleanup step so one locked file never skips the rest.
+            failures: list[str] = []
+            try:
+                storage.delete(storage_key)
+            except OSError:
+                failures.append("original_file")
+            try:
+                storage.delete_derived_pages(storage_key)
+            except OSError:
+                failures.append("derived_pages")
+            for run_id in affected_run_ids:
+                try:
+                    remove_cached_report_for_run(settings, run_id)
+                except OSError:
+                    failures.append(f"cached_report_run_{run_id}")
+
+            if failures:
+                record_audit(
+                    session,
+                    "document",
+                    str(document_id),
+                    "document_cleanup_incomplete",
+                    after={"failed_artifacts": failures},
+                    reason=reason,
+                    actor=settings.actor,
+                )
+                session.commit()
+                if cleanup_errors is not None:
+                    cleanup_errors.extend(failures)
     return True

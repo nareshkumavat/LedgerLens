@@ -23,7 +23,15 @@ DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_MAX_PDF_PAGES = 20
 DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP cap against decompression bombs
 DEFAULT_MAX_PDF_PAGE_POINTS = 2500.0  # ~88 cm max side length; prevents huge pixmaps
-DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1", "testserver")
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
+DEFAULT_ALLOWED_ORIGINS = (
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://[::1]:8000",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://[::1]:5173",
+)
 ALLOWED_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
 
 
@@ -40,6 +48,10 @@ class Settings:
     max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
     max_pdf_page_points: float = DEFAULT_MAX_PDF_PAGE_POINTS
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
+    allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
+    require_origin_for_mutations: bool = True
+    # Opt-in exclusively for in-process Starlette TestClient suites.
+    allow_test_client: bool = False
     extractor_version: str = "native-pdf-v1"
     ruleset_version: str = "v1"
     # Description similarity threshold (0-100) and ambiguity margin in points.
@@ -84,6 +96,7 @@ class Settings:
         max_pages = os.environ.get("LEDGERLENS_MAX_PDF_PAGES")
         max_pixels = os.environ.get("LEDGERLENS_MAX_IMAGE_PIXELS")
         max_page_points = os.environ.get("LEDGERLENS_MAX_PDF_PAGE_POINTS")
+        allowed_origins = os.environ.get("LEDGERLENS_ALLOWED_ORIGINS")
         fuzzy_threshold = os.environ.get("LEDGERLENS_FUZZY_THRESHOLD")
         fuzzy_margin = os.environ.get("LEDGERLENS_FUZZY_MARGIN")
         kwargs: dict = {}
@@ -97,6 +110,10 @@ class Settings:
             kwargs["max_image_pixels"] = int(max_pixels)
         if max_page_points:
             kwargs["max_pdf_page_points"] = float(max_page_points)
+        if allowed_origins:
+            parsed = tuple(item.strip() for item in allowed_origins.split(",") if item.strip())
+            if parsed:
+                kwargs["allowed_origins"] = parsed
         if fuzzy_threshold:
             kwargs["fuzzy_threshold"] = float(fuzzy_threshold)
         if fuzzy_margin:

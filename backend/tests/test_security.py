@@ -1,10 +1,15 @@
-"""Phase 1E security, privacy, input-validation and data-lifecycle regression tests."""
+"""Phase 1E / 1E.2 security, privacy, input-validation, and data-lifecycle tests."""
 from __future__ import annotations
 
+import asyncio
 import struct
+import subprocess
+import sys
+import threading
 import zlib
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pymupdf
 import pytest
@@ -21,9 +26,10 @@ from app.models import (
     LineItem,
     ReconciliationRun,
 )
-from app.services.evidence import page_cache_path, render_pdf_page
+from app.services.evidence import _image_dimensions, page_cache_path, render_pdf_page
 from app.services.report import report_path
-from app.services.storage import Storage, atomic_write_bytes
+from app.services.storage import Storage, atomic_write_bytes, ensure_contained
+from app.services.validate import _validate_pdf, validate_upload
 from app.utils.money import parse_decimal
 from conftest import upload_and_process
 
@@ -38,11 +44,13 @@ def _minimal_png_with_ihdr(width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
 
 
-def _minimal_jpeg_with_sof0(width: int, height: int) -> bytes:
-    """Build a minimal JPEG stream with an SOF0 frame header for cap testing."""
-    sof0_payload = struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00"
-    sof0 = b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload
-    return b"\xff\xd8" + sof0 + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00" + b"\xff\xd9"
+def _sof_segment(marker: int, width: int, height: int) -> bytes:
+    payload = struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00"
+    return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+
+def _minimal_jpeg_with_sof(width: int, height: int, marker: int = 0xC0) -> bytes:
+    return b"\xff\xd8" + _sof_segment(marker, width, height) + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00" + b"\xff\xd9"
 
 
 def _oversized_pdf_bytes(width_pt: float, height_pt: float) -> bytes:
@@ -51,6 +59,52 @@ def _oversized_pdf_bytes(width_pt: float, height_pt: float) -> bytes:
     data = doc.tobytes()
     doc.close()
     return data
+
+
+async def _raw_asgi_request(
+    app,
+    method: str,
+    path: str,
+    *,
+    headers: list[tuple[bytes, bytes]],
+    client: tuple[str, int] | None = ("127.0.0.1", 50000),
+    scheme: str = "http",
+    http_version: str = "1.1",
+) -> tuple[int, dict[str, str], bytes]:
+    sent: list[dict] = []
+    consumed = False
+
+    async def receive():
+        nonlocal consumed
+        consumed = True
+        return {"type": "http.request", "body": b"{}" if method in ("POST", "PUT", "PATCH") else b"", "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": http_version,
+        "method": method,
+        "scheme": scheme,
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "server": ("127.0.0.1", 8000),
+        "client": client,
+    }
+    await app(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start.get("headers", [])}
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], resp_headers, body
+
+
+def _assert_security_headers(headers: dict[str, str]) -> None:
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert headers.get("referrer-policy") == "no-referrer"
 
 
 _BAD_STORAGE_KEYS = [
@@ -64,6 +118,7 @@ _BAD_STORAGE_KEYS = [
     "%2e%2e%2fsecret.pdf",
     "a" * 32 + ".pdf\n",
     "a" * 32 + ".pdf\x00.png",
+    "a" * 32 + ".pdf:stream",
     "a" * 32 + ".exe",
     "not-a-hex-key.pdf",
     "a" * 31 + ".pdf",
@@ -91,7 +146,7 @@ def test_storage_key_rejects_traversal_and_malformed_keys(settings: Settings, ba
 
     assert storage.exists(bad_key) is False
     assert storage.delete(bad_key) is False
-    storage.delete_derived_pages(bad_key)
+    assert storage.delete_derived_pages(bad_key) is False
 
     assert sentinel_upload.is_file()
     assert sentinel_page.is_file()
@@ -108,62 +163,207 @@ def test_page_cache_path_rejects_invalid_page_numbers(settings: Settings) -> Non
     assert valid.is_relative_to(settings.pages_dir.resolve())
 
 
-def test_host_header_validation_allows_loopback_and_blocks_rebinding(client: TestClient) -> None:
-    for good_host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000", "testserver"):
-        res = client.get("/api/health", headers={"Host": good_host})
-        assert res.status_code == 200, good_host
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction test")
+def test_ensure_contained_blocks_windows_junction_escape(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    junc = root / ("b" * 32)
+    created = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], capture_output=True, text=True)
+    if created.returncode != 0:
+        pytest.skip(f"Junction not permitted in environment: {created.stderr.strip()}")
+    try:
+        with pytest.raises(ValueError):
+            ensure_contained(root, junc / "page_0001.png")
+    finally:
+        subprocess.run(["cmd", "/c", "rmdir", str(junc)], check=False)
+    assert secret.is_file()
 
-    bad = client.get(
-        "/api/health",
-        headers={"Host": "evil.example:8000", "X-Forwarded-Host": "127.0.0.1:8000"},
+
+def test_production_defaults_enforce_loopback_client_ip(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "ip_data", frontend_dist=tmp_path / "no_fe")
+    app = create_app(settings)
+    try:
+        # Non-loopback clients blocked even when sending Host: localhost and spoofed X-Forwarded-For.
+        for remote in (("192.168.1.50", 44444), ("2001:db8::1", 44444), None, ("testclient", 1)):
+            status, headers, body = asyncio.run(
+                _raw_asgi_request(
+                    app,
+                    "GET",
+                    "/api/health",
+                    headers=[
+                        (b"host", b"localhost:8000"),
+                        (b"x-forwarded-for", b"127.0.0.1"),
+                        (b"x-forwarded-host", b"127.0.0.1:8000"),
+                    ],
+                    client=remote,
+                )
+            )
+            assert status == 403, (remote, status, body)
+            assert b"non_local_client" in body
+            _assert_security_headers(headers)
+
+        # IPv4, IPv6, and IPv4-mapped loopback clients allowed.
+        for good_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            status, headers, _body = asyncio.run(
+                _raw_asgi_request(
+                    app,
+                    "GET",
+                    "/api/health",
+                    headers=[(b"host", b"127.0.0.1:8000")],
+                    client=(good_ip, 50000),
+                )
+            )
+            assert status == 200, good_ip
+            _assert_security_headers(headers)
+    finally:
+        app.state.engine.dispose()
+
+
+def test_strict_host_validation_production_defaults(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "host_data", frontend_dist=tmp_path / "no_fe")
+    app = create_app(settings)
+    try:
+        for good_host in (b"127.0.0.1", b"127.0.0.1:8000", b"localhost:8000", b"LOCALHOST:8000", b"[::1]", b"[::1]:8000"):
+            status, headers, _ = asyncio.run(
+                _raw_asgi_request(app, "GET", "/api/health", headers=[(b"host", good_host)])
+            )
+            assert status == 200, good_host
+            _assert_security_headers(headers)
+
+        bad_header_lists = [
+            [],  # missing Host (HTTP/1.0)
+            [(b"host", b"127.0.0.1:8000"), (b"host", b"evil.example")],  # duplicate
+            [(b"host", b"evil.example"), (b"host", b"127.0.0.1:8000")],  # duplicate reversed
+            [(b"host", b"127.0.0.1:8000,evil.example")],  # comma-joined
+            [(b"host", b"evil.example:8000"), (b"x-forwarded-host", b"127.0.0.1:8000")],
+            [(b"host", b"testserver")],  # removed from prod defaults
+            [(b"host", b"localhost.")],  # trailing dot
+            [(b"host", b"localhost:abc")],  # malformed port
+            [(b"host", b"localhost:99999")],  # port out of range
+            [(b"host", b"localhost:0")],  # port 0
+            [(b"host", b"evil@localhost:8000")],  # userinfo
+            [(b"host", b"[::1]:abc")],  # malformed IPv6 port
+            [(b"host", b"[::1")],  # unclosed bracket
+            [(b"host", b"localhost%2eattacker.example")],  # encoded chars
+        ]
+        for hdrs in bad_header_lists:
+            status, headers, body = asyncio.run(
+                _raw_asgi_request(app, "GET", "/api/health", headers=hdrs, http_version="1.0")
+            )
+            assert status == 400, (hdrs, status, body)
+            assert b"invalid_host" in body
+            _assert_security_headers(headers)
+    finally:
+        app.state.engine.dispose()
+
+
+def test_strict_origin_and_csrf_validation_production_defaults(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "orig_data", frontend_dist=tmp_path / "no_fe")
+    app = create_app(settings)
+    try:
+        # Missing Origin fails closed on state-changing requests.
+        status, headers, body = asyncio.run(
+            _raw_asgi_request(app, "POST", "/api/transactions", headers=[(b"host", b"127.0.0.1:8000")])
+        )
+        assert status == 403
+        assert b"missing_origin" in body
+        _assert_security_headers(headers)
+
+        bad_origin_header_lists = [
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"https://evil.example")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"null")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://127.0.0.1:9999")],  # alternate localhost port
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"https://localhost:8000")],  # wrong scheme
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://localhost.attacker.example")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://user:pass@localhost:8000")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://localhost:8000/path")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://localhost:8000?x=1")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://localhost:8000#frag")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://127.0.0.1:8000, https://evil.example")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://127.0.0.1:5173"), (b"origin", b"https://evil.example")],
+            [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://127.0.0.1:8000"), (b"sec-fetch-site", b"cross-site")],
+        ]
+        for hdrs in bad_origin_header_lists:
+            status, headers, body = asyncio.run(
+                _raw_asgi_request(
+                    app,
+                    "POST",
+                    "/api/transactions",
+                    headers=[(b"content-type", b"application/json"), *hdrs],
+                )
+            )
+            assert status == 403, (hdrs, status, body)
+            assert b"untrusted_origin" in body
+            _assert_security_headers(headers)
+
+        # Allowed exact origins and exact same-origin on custom port.
+        allowed_cases = [
+            (b"127.0.0.1:8000", b"http://127.0.0.1:8000"),
+            (b"127.0.0.1:8000", b"http://127.0.0.1:5173"),
+            (b"localhost:8000", b"http://localhost:5173"),
+            (b"127.0.0.1:9123", b"http://127.0.0.1:9123"),  # exact same-origin on custom port
+        ]
+        for host_val, orig_val in allowed_cases:
+            status, headers, body = asyncio.run(
+                _raw_asgi_request(
+                    app,
+                    "POST",
+                    "/api/transactions",
+                    headers=[
+                        (b"content-type", b"application/json"),
+                        (b"host", host_val),
+                        (b"origin", orig_val),
+                    ],
+                )
+            )
+            assert status == 201, (host_val, orig_val, status, body)
+            _assert_security_headers(headers)
+    finally:
+        app.state.engine.dispose()
+
+
+def test_security_headers_guaranteed_on_all_error_categories_including_500(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "sec_data",
+        frontend_dist=tmp_path / "no_fe",
+        allow_test_client=True,
+        require_origin_for_mutations=False,
     )
-    assert bad.status_code == 400
-    assert bad.json()["error"]["code"] == "invalid_host"
-
-
-def test_origin_csrf_guard_on_state_changing_requests(client: TestClient) -> None:
-    blocked_origins = (
-        "https://evil.example",
-        "http://attacker.local:5173",
-        "null",
-        "javascript:alert(1)",
-    )
-    for origin in blocked_origins:
-        res = client.post("/api/transactions", json={}, headers={"Origin": origin})
-        assert res.status_code == 403, origin
-        assert res.json()["error"]["code"] == "untrusted_origin"
-
-    for allowed_origin in ("http://127.0.0.1:5173", "http://localhost:5173", "http://[::1]:5173"):
-        res = client.post("/api/transactions", json={}, headers={"Origin": allowed_origin})
-        assert res.status_code == 201, (allowed_origin, res.text)
-
-
-def test_security_headers_and_generic_500_handler(tmp_path: Path) -> None:
-    settings = Settings(data_dir=tmp_path / "sec_data", frontend_dist=tmp_path / "no_fe")
     app = create_app(settings)
 
     @app.get("/api/_test_boom")
     def _boom():
         raise RuntimeError(f"secret internal path {tmp_path / 'secret.db'}")
 
-    with TestClient(app, raise_server_exceptions=False) as tc:
-        ok = tc.get("/api/health")
-        assert ok.status_code == 200
-        assert ok.headers["x-content-type-options"] == "nosniff"
-        assert ok.headers["referrer-policy"] == "no-referrer"
-
-        boom = tc.get("/api/_test_boom")
-        assert boom.status_code == 500
-        assert boom.json() == {
-            "error": {
-                "code": "internal_error",
-                "message": "An unexpected internal error occurred.",
-            }
-        }
-        assert str(tmp_path) not in boom.text
-        assert "Traceback" not in boom.text
-        assert "RuntimeError" not in boom.text
-    app.state.engine.dispose()
+    try:
+        with TestClient(app, raise_server_exceptions=False) as tc:
+            for res, expected in (
+                (tc.get("/api/health"), 200),
+                (tc.get("/api/health", headers={"Host": "evil.example"}), 400),
+                (tc.post("/api/transactions", json={}, headers={"Origin": "https://evil.example"}), 403),
+                (tc.get("/api/documents/999999"), 404),
+                (tc.post("/api/transactions", json={"bogus": 1}), 422),
+                (tc.get("/api/_test_boom"), 500),
+            ):
+                assert res.status_code == expected, (expected, res.status_code, res.text)
+                assert res.headers.get("x-content-type-options") == "nosniff"
+                assert res.headers.get("referrer-policy") == "no-referrer"
+                if expected == 500:
+                    assert res.json() == {
+                        "error": {
+                            "code": "internal_error",
+                            "message": "An unexpected internal error occurred.",
+                        }
+                    }
+                    assert str(tmp_path) not in res.text
+                    assert "Traceback" not in res.text
+                    assert "RuntimeError" not in res.text
+    finally:
+        app.state.engine.dispose()
 
 
 def test_security_headers_on_file_page_and_report(client: TestClient) -> None:
@@ -190,23 +390,61 @@ def test_security_headers_on_file_page_and_report(client: TestClient) -> None:
         assert res.headers["cache-control"] == "private, no-store"
 
 
-def test_upload_and_render_resource_caps(client: TestClient, settings: Settings) -> None:
+def test_upload_and_render_resource_caps_and_multi_sof_jpeg(
+    client: TestClient, settings: Settings, monkeypatch
+) -> None:
     png_bomb = _minimal_png_with_ihdr(10_000, 10_000)  # 100 MP > 40 MP default cap
     res_png = client.post("/api/documents/upload", files={"file": ("bomb.png", png_bomb, "image/png")})
     assert res_png.status_code == 400
     assert res_png.json()["error"]["code"] == "image_too_large"
 
-    jpg_bomb = _minimal_jpeg_with_sof0(10_000, 10_000)  # 100 MP > 40 MP default cap
+    jpg_bomb = _minimal_jpeg_with_sof(10_000, 10_000, marker=0xC0)
     res_jpg = client.post("/api/documents/upload", files={"file": ("bomb.jpg", jpg_bomb, "image/jpeg")})
     assert res_jpg.status_code == 400
     assert res_jpg.json()["error"]["code"] == "image_too_large"
 
+    # Crafted multi-SOF JPEG [10000x10000, 10x10] must be rejected (no overwrite bypass).
+    multi_sof_bomb = (
+        b"\xff\xd8"
+        + _sof_segment(0xC0, 10_000, 10_000)
+        + _sof_segment(0xC0, 10, 10)
+        + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xd9"
+    )
+    res_multi = client.post("/api/documents/upload", files={"file": ("multi.jpg", multi_sof_bomb, "image/jpeg")})
+    assert res_multi.status_code == 400
+    assert res_multi.json()["error"]["code"] == "image_too_large"
+
+    # Multiple small SOF frames are also rejected as unsupported.
+    multi_sof_small = (
+        b"\xff\xd8"
+        + _sof_segment(0xC0, 10, 10)
+        + _sof_segment(0xC0, 12, 12)
+        + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xd9"
+    )
+    res_multi_s = client.post("/api/documents/upload", files={"file": ("multi2.jpg", multi_sof_small, "image/jpeg")})
+    assert res_multi_s.status_code == 400
+    assert res_multi_s.json()["error"]["code"] == "corrupted_image"
+
+    # Valid single-frame progressive JPEG (SOF2) stays accepted.
+    progressive = _minimal_jpeg_with_sof(64, 64, marker=0xC2)
+    meta = validate_upload("scan.jpg", progressive, settings)
+    assert meta.media_type == "image/jpeg"
+
+    # Header-first guard: _image_dimensions() must reject oversized image BEFORE calling pymupdf.Pixmap.
+    def _fail_if_called(*_args, **_kwargs):
+        raise AssertionError("pymupdf.Pixmap must not be called before header pixel-cap check!")
+
+    monkeypatch.setattr("app.services.evidence.pymupdf.Pixmap", _fail_if_called)
+    with pytest.raises(Exception) as pix_exc:
+        _image_dimensions(png_bomb, "image/png", max_pixels=settings.max_image_pixels)
+    assert getattr(pix_exc.value, "code", None) == "image_too_large"
+
+    # Oversized PDF page cap.
     big_pdf = _oversized_pdf_bytes(settings.max_pdf_page_points + 100, 800)
     res_pdf = client.post("/api/documents/upload", files={"file": ("huge.pdf", big_pdf, "application/pdf")})
     assert res_pdf.status_code == 400
     assert res_pdf.json()["error"]["code"] == "pdf_page_too_large"
 
-    # Direct renderer enforcement as defence in depth.
     with pytest.raises(Exception) as exc_info:
         render_pdf_page(
             big_pdf,
@@ -216,47 +454,130 @@ def test_upload_and_render_resource_caps(client: TestClient, settings: Settings)
         )
     assert getattr(exc_info.value, "code", None) == "pdf_page_too_large"
 
-    # Pixel cap triggered even if side lengths are below max_page_points (2400 * 2 = 4800 -> 23M px < 40M; use tight cap).
-    medium_pdf = _oversized_pdf_bytes(1000, 1000)
-    with pytest.raises(Exception) as px_exc:
-        render_pdf_page(medium_pdf, 1, max_pixels=100_000, max_page_points=2500.0)
-    assert getattr(px_exc.value, "code", None) == "image_too_large"
+
+@pytest.mark.parametrize("bad_dim", [float("nan"), float("inf"), float("-inf"), 0.0, -5.0])
+def test_non_finite_and_non_positive_pdf_dimensions_rejected(
+    settings: Settings, monkeypatch, bad_dim: float
+) -> None:
+    valid_pdf = _oversized_pdf_bytes(400, 400)
+
+    class _FakePage:
+        rect = SimpleNamespace(width=bad_dim, height=400.0)
+
+        def get_text(self, *_args):
+            return ""
+
+    class _FakeDoc:
+        needs_pass = False
+        page_count = 1
+
+        def __getitem__(self, _idx):
+            return _FakePage()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.services.validate.pymupdf.open", lambda **_kwargs: _FakeDoc())
+    with pytest.raises(Exception) as val_exc:
+        _validate_pdf(valid_pdf, settings)
+    assert getattr(val_exc.value, "code", None) == "corrupted_pdf"
+
+    monkeypatch.setattr("app.services.evidence.pymupdf.open", lambda **_kwargs: _FakeDoc())
+    with pytest.raises(Exception) as ren_exc:
+        render_pdf_page(valid_pdf, 1, max_pixels=settings.max_image_pixels, max_page_points=settings.max_pdf_page_points)
+    assert getattr(ren_exc.value, "code", None) == "corrupted_pdf"
 
 
-@pytest.mark.parametrize("bad_value", ["NaN", "Infinity", "-Infinity", "sNaN", "1e999", "1e-999"])
-def test_parse_decimal_and_extraction_patch_reject_non_finite_and_extremes(
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "sNaN",
+        "1e9999",
+        "1e-9999",
+        "0e1000000000",
+        "1,2,3",
+        "10%%%",
+        "1_000.50",
+        "\u0661\u0662\u0663",
+        "abc",
+    ],
+)
+def test_parse_decimal_and_header_corrections_reject_invalid_values(
     client: TestClient, bad_value: str
 ) -> None:
     with pytest.raises(ValueError):
         parse_decimal(bad_value, "amount")
-    assert parse_decimal("1250.50", "amount") == Decimal("1250.50")
+    assert parse_decimal("1,25,000.50", "amount") == Decimal("125000.50")
+    assert parse_decimal("12,345.00", "amount") == Decimal("12345.00")
 
     po_id = upload_and_process(client, 1, "po")
+    # Header correction must reject invalid values with 422.
+    hdr_res = client.patch(
+        f"/api/documents/{po_id}/extraction",
+        json={"fields": [{"field_name": "stated_total", "corrected_value": bad_value}]},
+    )
+    assert hdr_res.status_code == 422, (bad_value, hdr_res.text)
+
+    # Line-item correction must also reject invalid values with 422.
     ext = client.get(f"/api/documents/{po_id}/extraction").json()
     line_id = ext["line_items"][0]["id"]
-    res = client.patch(
+    line_res = client.patch(
         f"/api/documents/{po_id}/extraction",
         json={"line_items": [{"id": line_id, "unit_price": bad_value}]},
     )
-    assert res.status_code == 422, (bad_value, res.text)
+    assert line_res.status_code == 422, (bad_value, line_res.text)
 
 
-def test_request_schemas_forbid_extra_fields_and_bound_line_strings(client: TestClient) -> None:
+def test_valid_header_correction_persists_and_invalid_cannot_suppress_total_error(
+    client: TestClient,
+) -> None:
+    # TXN-0023 has an intentional invoice_total_arithmetic_error.
+    po_id = upload_and_process(client, 23, "po")
+    grn_id = upload_and_process(client, 23, "grn")
+    inv_id = upload_and_process(client, 23, "invoice")
+
+    # Attempting to overwrite stated_total with NaN fails and leaves reconciliation error intact.
+    bad = client.patch(
+        f"/api/documents/{inv_id}/extraction",
+        json={"fields": [{"field_name": "stated_total", "corrected_value": "NaN"}]},
+    )
+    assert bad.status_code == 422
+
+    tx = client.post(
+        "/api/transactions",
+        json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
+    )
+    assert tx.status_code == 201
+    run1 = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()
+    assert any(f["rule_id"] == "invoice_total_arithmetic_error" for f in run1["findings"])
+
+    # Valid Indian-formatted correction persists and is used by reconciliation.
+    good = client.patch(
+        f"/api/documents/{inv_id}/extraction",
+        json={"fields": [{"field_name": "stated_total", "corrected_value": "59,813.02"}]},
+    )
+    assert good.status_code == 200
+    reloaded = client.get(f"/api/documents/{inv_id}/extraction").json()
+    stated_field = next(f for f in reloaded["fields"] if f["field_name"] == "stated_total")
+    assert stated_field["corrected_value"] == "59813.02"
+
+    run2 = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()
+    assert not any(f["rule_id"] == "invoice_total_arithmetic_error" for f in run2["findings"])
+
+
+def test_request_schemas_forbid_extra_fields_and_strict_tolerance_keys(client: TestClient) -> None:
     po_id = upload_and_process(client, 1, "po")
     ext = client.get(f"/api/documents/{po_id}/extraction").json()
     line_id = ext["line_items"][0]["id"]
 
-    # DocumentTypePatch
     assert client.patch(
         f"/api/documents/{po_id}",
         json={"document_type": "purchase_order", "unexpected": True},
     ).status_code == 422
-
-    # ExtractionPatch / FieldCorrection / LineItemPatch / ConflictResolution
-    assert client.patch(
-        f"/api/documents/{po_id}/extraction",
-        json={"unexpected": 1},
-    ).status_code == 422
+    assert client.patch(f"/api/documents/{po_id}/extraction", json={"unexpected": 1}).status_code == 422
     assert client.patch(
         f"/api/documents/{po_id}/extraction",
         json={"fields": [{"field_name": "document_number", "corrected_value": "X", "extra": 1}]},
@@ -279,21 +600,22 @@ def test_request_schemas_forbid_extra_fields_and_bound_line_strings(client: Test
         },
     ).status_code == 422
 
-    # TransactionCreate / TransactionPatch
+    # Unknown tolerance_settings keys must be rejected, not silently dropped.
+    assert client.post(
+        "/api/transactions",
+        json={"tolerance_settings": {"evil_key": "999", "quantity_tolerance": "0"}},
+    ).status_code == 422
+    assert client.post(
+        "/api/transactions",
+        json={"tolerance_settings": {"quantity_tolerance": "1" * 33}},
+    ).status_code == 422
+
     assert client.post("/api/transactions", json={"extra": "nope"}).status_code == 422
     tx = client.post("/api/transactions", json={"po_document_id": po_id})
     assert tx.status_code == 201
     tx_id = tx.json()["id"]
     assert client.patch(f"/api/transactions/{tx_id}", json={"extra": "nope"}).status_code == 422
 
-    # FindingReviewPatch
-    grn_id = upload_and_process(client, 1, "grn")
-    inv_id = upload_and_process(client, 1, "invoice")
-    assert client.patch(
-        f"/api/transactions/{tx_id}",
-        json={"grn_document_id": grn_id, "invoice_document_id": inv_id},
-    ).status_code == 200
-    # Use a discrepancy scenario (TXN-0007) to get a real finding ID.
     po7 = upload_and_process(client, 7, "po")
     grn7 = upload_and_process(client, 7, "grn")
     inv7 = upload_and_process(client, 7, "invoice")
@@ -315,7 +637,7 @@ def test_atomic_write_bytes_cleans_temp_file_on_failure(tmp_path: Path, monkeypa
     assert target.read_bytes() == b"first"
     assert list(target.parent.glob(".tmp-*.part")) == []
 
-    def fail_replace(src, dst):
+    def fail_replace(_src, _dst):
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr("app.services.storage.os.replace", fail_replace)
@@ -326,24 +648,47 @@ def test_atomic_write_bytes_cleans_temp_file_on_failure(tmp_path: Path, monkeypa
     assert list(target.parent.glob(".tmp-*.part")) == []
 
 
-def test_delete_document_cleans_files_pages_rows_and_cached_reports(
+def test_delete_document_cleans_files_pages_rows_audits_and_cached_reports(
     client: TestClient, settings: Settings, app
 ) -> None:
     po_id = upload_and_process(client, 7, "po")
     grn_id = upload_and_process(client, 7, "grn")
     inv_id = upload_and_process(client, 7, "invoice")
 
-    # Populate page cache for the PO.
-    page_res = client.get(f"/api/documents/{po_id}/pages/1")
-    assert page_res.status_code == 200
+    # Create REAL extracted_field and line_item audit rows before deletion (non-vacuous!).
+    ext = client.get(f"/api/documents/{po_id}/extraction").json()
+    line_id = ext["line_items"][0]["id"]
+    patch_res = client.patch(
+        f"/api/documents/{po_id}/extraction",
+        json={
+            "fields": [{"field_name": "supplier_name", "corrected_value": "Audit Test Supplier"}],
+            "line_items": [{"id": line_id, "unit": "KG"}],
+        },
+    )
+    assert patch_res.status_code == 200
 
-    # Record storage key and linked child row IDs before deletion.
+    # Populate page cache for the PO.
+    assert client.get(f"/api/documents/{po_id}/pages/1").status_code == 200
+
+    # Record storage key and string entity IDs; confirm content audit rows EXIST before delete.
     with app.state.session_factory() as session:
         doc = session.get(Document, po_id)
         assert doc is not None
         storage_key = doc.storage_key
-        field_ids = [r.id for r in session.query(ExtractedField).filter_by(document_id=po_id).all()]
-        line_ids = [r.id for r in session.query(LineItem).filter_by(document_id=po_id).all()]
+        field_ids = [str(r.id) for r in session.query(ExtractedField).filter_by(document_id=po_id).all()]
+        line_ids = [str(r.id) for r in session.query(LineItem).filter_by(document_id=po_id).all()]
+        assert (
+            session.query(AuditLog)
+            .filter(AuditLog.entity == "extracted_field", AuditLog.entity_id.in_(field_ids))
+            .count()
+            >= 1
+        )
+        assert (
+            session.query(AuditLog)
+            .filter(AuditLog.entity == "line_item", AuditLog.entity_id.in_(line_ids))
+            .count()
+            >= 1
+        )
 
     storage = Storage(settings)
     orig_path = storage.path_for(storage_key)
@@ -357,58 +702,153 @@ def test_delete_document_cleans_files_pages_rows_and_cached_reports(
         json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
     )
     assert tx.status_code == 201
-    run = client.post(f"/api/transactions/{tx.json()['id']}/reconcile")
-    assert run.status_code == 200
-    run_id = run.json()["run_id"]
-    rep = client.get(f"/api/reports/{run_id}")
-    assert rep.status_code == 200
+    run_id = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_id}").status_code == 200
     cached_report = report_path(settings, run_id)
     assert cached_report.is_file()
 
     # Delete the PO with confirmation.
     deleted = client.delete(f"/api/documents/{po_id}?confirm=true")
     assert deleted.status_code == 204
-
-    # Disk artifacts removed, including stale cached PDF report.
     assert not orig_path.exists()
     assert not pages_dir.exists()
     assert not cached_report.exists()
 
-    # File and page endpoints return 404.
     assert client.get(f"/api/documents/{po_id}/file").status_code == 404
     assert client.get(f"/api/documents/{po_id}/pages/1").status_code == 404
 
-    # DB rows for document/fields/lines/jobs and their content audit logs are removed,
-    # while ReconciliationRun and Finding history remain intact.
     with app.state.session_factory() as session:
         assert session.get(Document, po_id) is None
         assert session.query(ExtractedField).filter_by(document_id=po_id).count() == 0
         assert session.query(LineItem).filter_by(document_id=po_id).count() == 0
         assert session.query(Job).filter_by(target_type="document", target_id=po_id).count() == 0
-        if field_ids:
-            assert (
-                session.query(AuditLog)
-                .filter(AuditLog.entity == "extracted_field", AuditLog.entity_id.in_(field_ids))
-                .count()
-                == 0
-            )
-        if line_ids:
-            assert (
-                session.query(AuditLog)
-                .filter(AuditLog.entity == "line_item", AuditLog.entity_id.in_(line_ids))
-                .count()
-                == 0
-            )
+        assert (
+            session.query(AuditLog)
+            .filter(AuditLog.entity == "extracted_field", AuditLog.entity_id.in_(field_ids))
+            .count()
+            == 0
+        )
+        assert (
+            session.query(AuditLog)
+            .filter(AuditLog.entity == "line_item", AuditLog.entity_id.in_(line_ids))
+            .count()
+            == 0
+        )
+        assert (
+            session.query(AuditLog)
+            .filter(AuditLog.entity == "document", AuditLog.entity_id == str(po_id), AuditLog.action == "document_deleted")
+            .count()
+            == 1
+        )
         assert session.get(ReconciliationRun, run_id) is not None
         assert session.query(Finding).filter_by(run_id=run_id).count() >= 1
 
-    # Regenerating the report succeeds and marks the deleted document clearly.
     regen = client.get(f"/api/reports/{run_id}")
     assert regen.status_code == 200
     assert cached_report.is_file()
     doc_pdf = pymupdf.open(stream=regen.content, filetype="pdf")
-    full_text = "\n".join(page.get_text("text") for page in doc_pdf)
+    normalized_text = " ".join(" ".join(page.get_text("text") for page in doc_pdf).split())
     doc_pdf.close()
-    normalized_text = " ".join(full_text.split())
     assert "Deleted after this run" in normalized_text
     assert "Deleted - evidence unavailable" in normalized_text
+
+
+def test_delete_document_isolates_cleanup_failure_and_audits_incomplete(
+    client: TestClient, settings: Settings, app, monkeypatch
+) -> None:
+    po_id = upload_and_process(client, 7, "po")
+    grn_id = upload_and_process(client, 7, "grn")
+    inv_id = upload_and_process(client, 7, "invoice")
+    assert client.get(f"/api/documents/{po_id}/pages/1").status_code == 200
+
+    with app.state.session_factory() as session:
+        storage_key = session.get(Document, po_id).storage_key
+
+    tx = client.post(
+        "/api/transactions",
+        json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
+    )
+    run_id = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()["run_id"]
+    assert client.get(f"/api/reports/{run_id}").status_code == 200
+    cached_report = report_path(settings, run_id)
+    pages_dir = Storage(settings).pages_dir_for(storage_key)
+
+    def locked_delete(_key):
+        raise PermissionError("simulated Windows file lock")
+
+    monkeypatch.setattr(app.state.storage, "delete", locked_delete)
+    res = client.delete(f"/api/documents/{po_id}?confirm=true")
+    assert res.status_code == 500
+    assert res.json()["error"]["code"] == "cleanup_incomplete"
+    assert str(settings.data_dir) not in res.text
+    # Independent cleanup steps still ran!
+    assert not pages_dir.exists()
+    assert not cached_report.exists()
+
+    with app.state.session_factory() as session:
+        audit = (
+            session.query(AuditLog)
+            .filter(
+                AuditLog.entity == "document",
+                AuditLog.entity_id == str(po_id),
+                AuditLog.action == "document_cleanup_incomplete",
+            )
+            .one()
+        )
+        assert audit.after_value == {"failed_artifacts": ["original_file"]}
+
+
+def test_concurrent_report_generation_and_delete_leaves_no_stale_cached_pdf(
+    client: TestClient, settings: Settings, app, monkeypatch
+) -> None:
+    from app.services import ingest, report
+
+    po_id = upload_and_process(client, 7, "po")
+    grn_id = upload_and_process(client, 7, "grn")
+    inv_id = upload_and_process(client, 7, "invoice")
+    tx = client.post(
+        "/api/transactions",
+        json={"po_document_id": po_id, "grn_document_id": grn_id, "invoice_document_id": inv_id},
+    )
+    run_id = client.post(f"/api/transactions/{tx.json()['id']}/reconcile").json()["run_id"]
+
+    report_entered = threading.Event()
+    release_report = threading.Event()
+    orig_build = report._build_pdf
+
+    def slow_build(*args, **kwargs):
+        report_entered.set()
+        assert release_report.wait(timeout=10)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(report, "_build_pdf", slow_build)
+
+    errors: list[BaseException] = []
+
+    def run_report():
+        try:
+            with app.state.session_factory() as sess:
+                report.generate_report_pdf(sess, settings, run_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_delete():
+        try:
+            with app.state.session_factory() as sess:
+                ingest.delete_document(sess, settings, app.state.storage, po_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_report = threading.Thread(target=run_report)
+    t_delete = threading.Thread(target=run_delete)
+    t_report.start()
+    assert report_entered.wait(timeout=10)
+    t_delete.start()
+    # Give delete thread a moment to block on the per-run lock while report holds it.
+    release_report.set()
+    t_report.join(timeout=10)
+    t_delete.join(timeout=10)
+    assert not errors, errors
+
+    # After both finish, the stale cached PDF generated BEFORE deletion MUST NOT survive.
+    assert not report_path(settings, run_id).exists()

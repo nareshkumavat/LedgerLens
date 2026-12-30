@@ -99,10 +99,17 @@ class Storage:
         stem = key.split(".", 1)[0]
         return ensure_contained(self.pages_dir, self.pages_dir / stem)
 
-    def delete_derived_pages(self, storage_key: str) -> None:
-        """Remove derived page images for a valid document storage key only."""
+    def delete_derived_pages(self, storage_key: str) -> bool:
+        """Remove derived page images for a valid document storage key only.
+
+        Returns True if the directory was removed, False if it did not exist or
+        the key was invalid. Raises OSError if removal fails.
+        """
         try:
             target = self.pages_dir_for(storage_key)
         except ValueError:
-            return
-        shutil.rmtree(target, ignore_errors=True)
+            return False
+        if not target.exists():
+            return False
+        shutil.rmtree(target)
+        return True
