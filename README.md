@@ -118,8 +118,8 @@ There are no cloud APIs, no external LLM calls, no CDN assets, no browser storag
 | Database | SQLite, SQLAlchemy `2.1.10` (`PRAGMA foreign_keys=ON`) |
 | Document & rules | PyMuPDF `2.3`, RapidFuzz `4.0.1`, ReportLab `5.2.0`, Python `Decimal` |
 | Backend testing | Pytest `9.2.0`, httpx `0.29.0` |
-| Frontend | React `18.3.1`, TypeScript `5.7.2`, Vite `5.4.21`, PostCSS `8.5.35`, Tailwind CSS `3.4.16`, Radix Dialog `1.1.4`, Lucide icons `0.468.0`, React Router `6.30.6` |
-| Frontend testing | Vitest `2.1.9`, Testing Library, jsdom `25.0.1` |
+| Frontend | React `18.3.1`, TypeScript `5.7.2`, Vite `7.3.8`, `@vitejs/plugin-react` `4.7.0`, PostCSS `8.5.35`, Tailwind CSS `3.4.16`, Radix Dialog `1.1.4`, Lucide icons `0.468.0`, React Router `7.18.8` |
+| Frontend testing | Vitest `4.1.12`, Testing Library, jsdom `31.3.0`, `@types/node` `22.20.8` |
 
 Exact pinned versions live in [`backend/requirements.txt`](backend/requirements.txt), [`tools/requirements.txt`](tools/requirements.txt), and [`frontend/package.json`](frontend/package.json) / [`frontend/package-lock.json`](frontend/package-lock.json).
 
@@ -132,7 +132,7 @@ Exact pinned versions live in [`backend/requirements.txt`](backend/requirements.
 | Tool | Declared minimum | Tested version (Windows AMD64) |
 |---|---|---|
 | Python | `>=3.11` (from `fastapi`, `uvicorn`, `sqlalchemy`, `pymupdf`, `python-multipart`, `rapidfuzz` metadata) | `Python 3.11.9` |
-| Node.js | `^18.0.0 \|\| >=20.0.0` (from `vite 5.4.21` and `vitest 2.1.9` `engines`) | `Node.js v24.19.0` |
+| Node.js | `^22.22.2 \|\| ^24.15.0 \|\| >=26.0.0` (from `jsdom 31.3.0`; `vite 7.3.8` requires `^20.19.0 \|\| >=22.12.0`, `vitest 4.1.12` requires `^20 \|\| ^22 \|\| >=24`) | `Node.js v24.19.0` |
 | npm | bundled with Node.js | `npm 11.16.0` |
 | Git | optional if downloading an archive | `git 2.45.2.windows.1` |
 | Shell | Windows PowerShell 5.1+ | Windows PowerShell |

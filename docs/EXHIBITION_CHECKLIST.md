@@ -9,6 +9,7 @@ Use this checklist before travelling to the exhibition venue (TECH EXPO 2027, Pa
 ## 1. Before Leaving for the Venue (Internet Needed Once)
 
 - [ ] Pull or verify the intended Git commit on `main` (`git status -sb` clean).
+- [ ] Confirm runtime versions installed (`Python >=3.11`, `Node.js ^22.22.2 || ^24.15.0 || >=26.0.0`; tested with `Python 3.11.9`, `Node.js v24.19.0`, `npm 11.16.0`).
 - [ ] Backend virtual environment created and dependencies installed:
   ```powershell
   python -m venv .venv-backend
