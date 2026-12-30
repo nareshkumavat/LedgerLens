@@ -8,6 +8,7 @@ __pycache__/
 
 # Local application data (never commit)
 data/
+demo_data/
 /models/
 
 # OCR experiment downloads and model caches
