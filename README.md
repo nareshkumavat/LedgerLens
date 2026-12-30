@@ -118,8 +118,8 @@ There are no cloud APIs, no external LLM calls, no CDN assets, no browser storag
 | Database | SQLite, SQLAlchemy `2.1.10` (`PRAGMA foreign_keys=ON`) |
 | Document & rules | PyMuPDF `2.3`, RapidFuzz `4.0.1`, ReportLab `5.2.0`, Python `Decimal` |
 | Backend testing | Pytest `9.2.0`, httpx `0.29.0` |
-| Frontend | React `18.3.1`, TypeScript `5.7.2`, Vite `5.4.11`, Tailwind CSS `3.4.16`, Radix Dialog `1.1.4`, Lucide icons `0.468.0`, React Router `6.28.0` |
-| Frontend testing | Vitest `2.1.8`, Testing Library, jsdom `25.0.1` |
+| Frontend | React `18.3.1`, TypeScript `5.7.2`, Vite `5.4.21`, PostCSS `8.5.35`, Tailwind CSS `3.4.16`, Radix Dialog `1.1.4`, Lucide icons `0.468.0`, React Router `6.30.6` |
+| Frontend testing | Vitest `2.1.9`, Testing Library, jsdom `25.0.1` |
 
 Exact pinned versions live in [`backend/requirements.txt`](backend/requirements.txt), [`tools/requirements.txt`](tools/requirements.txt), and [`frontend/package.json`](frontend/package.json) / [`frontend/package-lock.json`](frontend/package-lock.json).
 
@@ -132,7 +132,7 @@ Exact pinned versions live in [`backend/requirements.txt`](backend/requirements.
 | Tool | Declared minimum | Tested version (Windows AMD64) |
 |---|---|---|
 | Python | `>=3.11` (from `fastapi`, `uvicorn`, `sqlalchemy`, `pymupdf`, `python-multipart`, `rapidfuzz` metadata) | `Python 3.11.9` |
-| Node.js | `^18.0.0 \|\| >=20.0.0` (from `vite 5.4.11` and `vitest 2.1.8` `engines`) | `Node.js v24.19.0` |
+| Node.js | `^18.0.0 \|\| >=20.0.0` (from `vite 5.4.21` and `vitest 2.1.9` `engines`) | `Node.js v24.19.0` |
 | npm | bundled with Node.js | `npm 11.16.0` |
 | Git | optional if downloading an archive | `git 2.45.2.windows.1` |
 | Shell | Windows PowerShell 5.1+ | Windows PowerShell |
@@ -280,7 +280,7 @@ All dataset accuracy and matching measurements in [`docs/DECISIONS.md`](docs/DEC
 
 ## 10. Exhibition Demonstration
 
-See **[`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md)** for the full 5–8 minute live exhibition walkthrough, exact verified sample sets (`TXN-0001` matched and `TXN-0007` discrepancy), presenter notes, failure recovery, and backup sequence.
+See **[`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md)** for the full 5–8 minute live exhibition walkthrough, exact verified sample sets (`TXN-0001` matched and `TXN-0007` discrepancy), presenter notes, failure recovery, and backup sequence. See **[`docs/EXHIBITION_CHECKLIST.md`](docs/EXHIBITION_CHECKLIST.md)** for the pre-venue, venue, and backup checklist.
 
 Quick demo launch (uses isolated `demo_data/`, never touches `data/` or `samples/`):
 
