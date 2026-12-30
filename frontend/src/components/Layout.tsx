@@ -55,7 +55,7 @@ export function Layout() {
               </div>
               <p className="text-xs leading-5 text-slate-600">{health.privacy_claim}</p>
             </div>
-            <p className="mt-3 px-1 text-[11px] text-slate-400">Version {health.version}</p>
+            <p className="mt-3 px-1 text-[11px] text-slate-600">Version {health.version}</p>
           </div>
         </aside>
 
@@ -105,7 +105,7 @@ export function Layout() {
           <footer className="border-t border-slate-200 bg-white">
             <div className="mx-auto max-w-[1400px] px-4 py-4 sm:px-6 lg:px-8">
               <p className="text-xs leading-5 text-slate-500">{health.disclaimer}</p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-slate-600">
                 {health.privacy_claim} All data stays in the local application folder.
               </p>
             </div>

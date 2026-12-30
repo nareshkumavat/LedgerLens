@@ -177,31 +177,39 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     const details = await waitFor(() => detailCard('Document details'))
     await within(details).findByText('txn_0001_invoice.pdf')
     expect(within(details).getByText('application/pdf')).toBeInTheDocument()
-    await within(details).findByText('Awaiting review', {}, { timeout: 15000 })
-    expect(within(details).getByText('Extracted')).toBeInTheDocument()
-    expect(within(details).getAllByText('1').length).toBeGreaterThan(0)
+    await within(details).findByText('Ready to check', {}, { timeout: 15000 })
+    await user.click(within(details).getByRole('button', { name: 'Close document details' }))
+    await waitFor(() => expect(screen.queryByText('Document details')).not.toBeInTheDocument())
+    const uploadedRow = (await screen.findByText('txn_0001_invoice.pdf')).closest('tr') as HTMLElement
+    await user.click(within(uploadedRow).getByRole('button', { name: 'Inspect' }))
+    const reopenedDetails = await waitFor(() => detailCard('Document details'))
+    expect(within(reopenedDetails).getByText('txn_0001_invoice.pdf')).toBeInTheDocument()
+    expect(within(reopenedDetails).getByText('application/pdf')).toBeInTheDocument()
+    expect(within(reopenedDetails).getByText('Ready to check')).toBeInTheDocument()
+    expect(within(reopenedDetails).getByText('Extracted')).toBeInTheDocument()
+    expect(within(reopenedDetails).getAllByText('1').length).toBeGreaterThan(0)
     await waitFor(() => {
-      const select = within(details).getByLabelText('Correct document type') as HTMLSelectElement
+      const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('supplier_tax_invoice')
-      expect(within(details).getByText('Predicted type').parentElement).toHaveTextContent('Supplier Tax Invoice')
+      expect(within(reopenedDetails).getByText('Predicted type').parentElement).toHaveTextContent('Supplier Tax Invoice')
     })
 
     // Document-type correction, then restore the correct type.
-    const typeSelect = within(details).getByLabelText('Correct document type')
+    const typeSelect = within(reopenedDetails).getByLabelText('Correct document type')
     await user.selectOptions(typeSelect, 'goods_received_note')
-    await user.click(within(details).getByRole('button', { name: 'Save type' }))
+    await user.click(within(reopenedDetails).getByRole('button', { name: 'Save type' }))
     await waitFor(() => {
-      const select = within(details).getByLabelText('Correct document type') as HTMLSelectElement
+      const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('goods_received_note')
-      expect(within(details).getByText('Corrected type').parentElement).toHaveTextContent('Goods Receipt Note')
+      expect(within(reopenedDetails).getByText('Corrected type').parentElement).toHaveTextContent('Goods Receipt Note')
     })
     expect(screen.getByText(/Corrected from Supplier Tax Invoice/)).toBeInTheDocument()
-    await user.selectOptions(within(details).getByLabelText('Correct document type'), 'supplier_tax_invoice')
-    await user.click(within(details).getByRole('button', { name: 'Save type' }))
+    await user.selectOptions(within(reopenedDetails).getByLabelText('Correct document type'), 'supplier_tax_invoice')
+    await user.click(within(reopenedDetails).getByRole('button', { name: 'Save type' }))
     await waitFor(() => {
-      const select = within(details).getByLabelText('Correct document type') as HTMLSelectElement
+      const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('supplier_tax_invoice')
-      expect(within(details).getByText('Corrected type').parentElement).toHaveTextContent('Supplier Tax Invoice')
+      expect(within(reopenedDetails).getByText('Corrected type').parentElement).toHaveTextContent('Supplier Tax Invoice')
     })
     expect(screen.queryByText(/Corrected from/)).not.toBeInTheDocument()
 
@@ -217,7 +225,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     expect(originalSupplier.length).toBeGreaterThan(0)
 
     // Open the extraction review screen.
-    await user.click(within(details).getByRole('link', { name: 'Review extracted data' }))
+    await user.click(within(reopenedDetails).getByRole('link', { name: 'Review extracted data' }))
     await waitHeading('txn_0001_invoice.pdf')
     const supplierInput = (await screen.findByLabelText('Supplier name value')) as HTMLInputElement
     await waitFor(() => expect(supplierInput.value).toBe(originalSupplier))
@@ -459,11 +467,29 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     expect(screen.getByText('Result summary')).toBeInTheDocument()
     expect(screen.getAllByText(formatINR(result.summary.total_potentially_affected_amount)).length).toBeGreaterThan(0)
     expect(screen.getByText('GRN accepted')).toBeInTheDocument()
+    expect(screen.getAllByText(/Matched by SKU/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/match: sku/i)).not.toBeInTheDocument()
+    const matchTable = screen.getByText('Line comparison').closest('div.rounded-xl') as HTMLElement
+    const matchTechSummary = within(matchTable).getAllByText('Technical details')[0]
+    const matchTechDetails = matchTechSummary.closest('details') as HTMLDetailsElement
+    expect(matchTechDetails.open).toBe(false)
+    await user.click(matchTechSummary)
+    expect(matchTechDetails.open).toBe(true)
+    expect(within(matchTechDetails).getByText(/Match method:/)).toBeInTheDocument()
+    expect(within(matchTechDetails).getByText('sku')).toBeInTheDocument()
+    expect(within(matchTechDetails).getByText(/Score:/)).toBeInTheDocument()
+    expect(within(matchTechDetails).getByText('100.00')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: `Open finding ${finding.id}` }))
     const panel = findingPanel()
     expect(within(panel).getByText('Quantity mismatch')).toBeInTheDocument()
-    expect(within(panel).getAllByText(/quantity_exceeds_received/).length).toBeGreaterThan(0)
+    const techSummary = within(panel).getByText('Technical details')
+    const techDetails = techSummary.closest('details') as HTMLDetailsElement
+    expect(techDetails).not.toBeNull()
+    expect(techDetails.open).toBe(false)
+    await user.click(techSummary)
+    expect(techDetails.open).toBe(true)
+    expect(within(techDetails).getByText('quantity_exceeds_received')).toBeInTheDocument()
     expect(within(panel).getByText('Ordered quantity (PO)')).toBeInTheDocument()
     expect(within(panel).getByText('Accepted quantity (GRN)')).toBeInTheDocument()
     expect(within(panel).getByText('Calculated difference')).toBeInTheDocument()
@@ -503,11 +529,11 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
 
     // Review: a decision needs a reason, then accept an exception.
     const activePanel = findingPanel()
-    await user.click(within(activePanel).getByRole('button', { name: 'Accept authorised exception' }))
+    await user.click(within(activePanel).getByRole('button', { name: 'Accept exception' }))
     expect(await within(activePanel).findByText('Enter a reason before recording this decision.')).toBeInTheDocument()
     const reasonBox = within(activePanel).getByLabelText('Review reason')
     await user.type(reasonBox, 'Accepted after supplier call')
-    await user.click(within(activePanel).getByRole('button', { name: 'Accept authorised exception' }))
+    await user.click(within(activePanel).getByRole('button', { name: 'Accept exception' }))
     await screen.findByText('Accepted exception recorded')
     await waitFor(() => {
       const updatedPanel = findingPanel()
@@ -593,6 +619,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     const overview = await api.getOverview()
     expect(overview.total_transactions).toBeGreaterThanOrEqual(3)
     expect(screen.getByText('Total transactions')).toBeInTheDocument()
+    expect(screen.getByText('Needs review')).toBeInTheDocument()
     expect(screen.getByText('Recent transactions')).toBeInTheDocument()
     expect(screen.getAllByText(String(overview.total_transactions)).length).toBeGreaterThan(0)
     expect(screen.getAllByText('TXN-0007-UI').length).toBeGreaterThan(0)

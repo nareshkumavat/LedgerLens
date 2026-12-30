@@ -112,7 +112,7 @@ export function OverviewPage() {
     <div>
       <PageHeader
         title="Overview"
-        description="Reconciliation status across stored transactions. Processing status is a separate document state and is shown with each document."
+        description="Reconciliation status across your stored transactions."
         actions={
           <>
             {uploadButton}
@@ -141,7 +141,7 @@ export function OverviewPage() {
               accent="bg-slate-100"
             />
             <StatCard
-              label="Awaiting review"
+              label="Needs review"
               value={overview.awaiting_review}
               helper="Reconciliation status: Needs review"
               icon={<Clock className="h-5 w-5 text-amber-700" />}
@@ -203,7 +203,7 @@ export function OverviewPage() {
                 </Link>
               </CardHeader>
               <CardContent className="px-0 pb-0 pt-0">
-                <div className="overflow-x-auto">
+                <div className="relative overflow-x-auto">
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -212,7 +212,7 @@ export function OverviewPage() {
                         <th>Reconciliation status</th>
                         <th>Documents and processing status</th>
                         <th>Updated</th>
-                        <th>
+                        <th className="relative">
                           <span className="sr-only">Actions</span>
                         </th>
                       </tr>
@@ -226,7 +226,7 @@ export function OverviewPage() {
                             </Link>
                             <p className="mt-0.5 text-xs text-slate-500">ID {transaction.id}</p>
                           </td>
-                          <td>{transaction.supplier_name || <span className="text-slate-400">Not set</span>}</td>
+                          <td>{transaction.supplier_name || <span className="text-slate-600">Not set</span>}</td>
                           <td>
                             <ReconciliationStatusBadge status={transaction.status} />
                             {transaction.latest_run && (

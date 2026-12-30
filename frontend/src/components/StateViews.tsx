@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { Link } from 'react-router-dom'
-import { AlertCircle, ArrowLeft, Inbox } from 'lucide-react'
+import { ArrowLeft, Inbox } from 'lucide-react'
 import { Alert } from './ui/alert'
 import { Button } from './ui/button'
 import { Spinner } from './ui/progress'
@@ -59,10 +59,7 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
         ) : undefined
       }
     >
-      <span className="inline-flex items-start gap-1.5">
-        <AlertCircle className="mt-0.5 hidden h-4 w-4" />
-        {message}
-      </span>
+      {message}
     </Alert>
   )
 }

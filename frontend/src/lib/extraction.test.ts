@@ -8,6 +8,7 @@ import {
   correctedDiffersFromNorm,
   fieldEffective,
   findPreviousExtractedValue,
+  formatLineFindingHint,
   groupResultLabel,
   lineValue,
   summariseResult,
@@ -169,5 +170,55 @@ describe('extraction helpers', () => {
 
     // Never guess from value differences when conflicting_field_keys is absent.
     expect(conflictingFieldKeys(base)).toEqual([])
+  })
+
+  it('formats concise line-comparison finding hints for quantity and unit price mismatches', () => {
+    const qtyFinding = {
+      id: 1,
+      rule_id: 'quantity_exceeds_received',
+      compared_values: { ordered_qty: '72', accepted_qty: '69', invoiced_qty: '72', difference: '3' },
+      potentially_affected_amount: '2460.00',
+    } as unknown as Finding
+    expect(formatLineFindingHint(qtyFinding)).toBe('Difference: 3 · INR 2,460.00')
+
+    const priceFindingWithExposure = {
+      id: 2,
+      rule_id: 'unit_price_mismatch',
+      compared_values: { po_unit_price: '100.00', invoice_unit_price: '105.00', difference_per_unit: '5.00', invoiced_qty: '100' },
+      potentially_affected_amount: '500.00',
+    } as unknown as Finding
+    expect(formatLineFindingHint(priceFindingWithExposure)).toBe('INR 5.00 per unit · Affected: INR 500.00')
+
+    const priceFindingNoExposure = {
+      id: 3,
+      rule_id: 'unit_price_mismatch',
+      compared_values: { difference_per_unit: '12.50' },
+      potentially_affected_amount: null,
+    } as unknown as Finding
+    expect(formatLineFindingHint(priceFindingNoExposure)).toBe('INR 12.50 per unit')
+
+    const exposureOnly = {
+      id: 4,
+      rule_id: 'extra_invoice_line',
+      compared_values: null,
+      potentially_affected_amount: '750.00',
+    } as unknown as Finding
+    expect(formatLineFindingHint(exposureOnly)).toBe('INR 750.00')
+
+    const emptyFinding = {
+      id: 5,
+      rule_id: 'missing_grn_line',
+      compared_values: [],
+      potentially_affected_amount: null,
+    } as unknown as Finding
+    expect(formatLineFindingHint(emptyFinding)).toBeNull()
+
+    const blankDiffPerUnit = {
+      id: 6,
+      rule_id: 'unit_price_mismatch',
+      compared_values: { difference_per_unit: '   ' },
+      potentially_affected_amount: null,
+    } as unknown as Finding
+    expect(formatLineFindingHint(blankDiffPerUnit)).toBeNull()
   })
 })

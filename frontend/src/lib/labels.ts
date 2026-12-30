@@ -81,7 +81,7 @@ export const PROCESSING_STATUS_LABELS: Record<string, string> = {
   uploaded: 'Uploaded',
   validating: 'Validating',
   extracting: 'Extracting',
-  awaiting_review: 'Awaiting review',
+  awaiting_review: 'Ready to check',
   ready_to_reconcile: 'Ready to reconcile',
   reconciling: 'Reconciling',
   completed: 'Completed',
@@ -272,9 +272,29 @@ export function formatINR(value: string | number | null | undefined): string {
   return `INR ${formatted}`
 }
 
+export const MATCH_METHOD_LABELS: Record<string, string> = {
+  sku: 'Matched by SKU',
+  desc_exact: 'Matched by exact description',
+  fuzzy: 'Matched by similar description',
+}
+
+export function formatMatchMethod(method: string | null | undefined): string | null {
+  if (!method) return null
+  return MATCH_METHOD_LABELS[method] ?? `Matched (${method.replace(/_/g, ' ')})`
+}
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
+const NAIVE_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/
+
 export function formatDateTime(value: string | null | undefined): string {
   if (!value) return '-'
-  const date = new Date(value)
+  const trimmed = value.trim()
+  if (!trimmed) return '-'
+  if (DATE_ONLY_RE.test(trimmed)) return trimmed
+  const normalised = NAIVE_ISO_DATETIME_RE.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed
+  const date = new Date(normalised)
   if (Number.isNaN(date.getTime())) return value
   return date.toLocaleString('en-GB', {
     day: '2-digit',

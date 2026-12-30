@@ -103,7 +103,7 @@ function SourceButton({
   label: string
   onOpen: (target: EvidenceTarget) => void
 }) {
-  if (!page) return <span className="text-xs text-slate-400">No page</span>
+  if (!page) return <span className="text-xs text-slate-600">No page</span>
   return (
     <Button
       size="sm"
@@ -118,7 +118,7 @@ function SourceButton({
 }
 
 function ExtractedNote({ raw, norm }: { raw: string | null; norm: string | null }) {
-  if (!raw && !norm) return <p className="mt-1 text-[11px] text-slate-400">Not extracted</p>
+  if (!raw && !norm) return <p className="mt-1 text-[11px] text-slate-600">Not extracted</p>
   return (
     <p className="mt-1 text-[11px] leading-4 text-slate-500">
       Extracted: {norm ?? raw}
@@ -857,7 +857,7 @@ export function ExtractionReviewPage() {
                                     <p className="text-[11px] text-slate-500">Corrected by {item.corrected_by}</p>
                                   )}
                                   {!item.needs_review && !(item.validation_flags && item.validation_flags.length > 0) && (
-                                    <span className="text-xs text-slate-400">No flags</span>
+                                    <span className="text-xs text-slate-600">No flags</span>
                                   )}
                                 </div>
                               </td>

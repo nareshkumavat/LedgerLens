@@ -33,18 +33,19 @@ import {
   FINDING_CATEGORY_LABELS,
   REVIEW_STATUS_LABELS,
   ROLE_LABELS,
-  RULE_LABELS,
   SEVERITY_LABELS,
   findRuleLabel,
   formatComparedValue,
   formatDateTime,
   formatINR,
+  formatMatchMethod,
   labelFor,
   reconciliationStatusTone,
 } from '../lib/labels'
 import {
   comparedEntries,
   evidenceItems,
+  formatLineFindingHint,
   groupResultLabel,
   lineProductLabel,
   linkedFindings,
@@ -100,9 +101,9 @@ function SummaryMetric({
   accent?: string
 }) {
   return (
-    <div className={cn('rounded-lg border border-slate-200 bg-white px-3.5 py-3', accent)}>
+    <div className={cn('rounded-lg border border-slate-200 bg-white px-3.5 py-2.5', accent)}>
       <p className="text-xs font-medium uppercase tracking-wide text-slate-500">{label}</p>
-      <p className="mt-1 text-xl font-semibold tabular-nums text-slate-900">{value}</p>
+      <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900 xl:text-xl">{value}</p>
       <p className="mt-0.5 text-xs leading-4 text-slate-500">{helper}</p>
     </div>
   )
@@ -132,6 +133,9 @@ export function TransactionDetailPage() {
   const [downloading, setDownloading] = React.useState(false)
 
   const [selectedFindingId, setSelectedFindingId] = React.useState<number | null>(null)
+  const [focusFindingRequest, setFocusFindingRequest] = React.useState(0)
+  const pendingFocusFindingRef = React.useRef(false)
+  const findingPanelRef = React.useRef<HTMLDivElement | null>(null)
   const [reviewReason, setReviewReason] = React.useState('')
   const [reviewError, setReviewError] = React.useState<string | null>(null)
   const [reviewBusy, setReviewBusy] = React.useState<string | null>(null)
@@ -191,6 +195,26 @@ export function TransactionDetailPage() {
     setReviewError(null)
     setReviewBusy(null)
   }, [selectedFindingId])
+
+  React.useEffect(() => {
+    if (!pendingFocusFindingRef.current || selectedFindingId === null) return
+    pendingFocusFindingRef.current = false
+    const el = findingPanelRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const inComfortableView =
+      rect.top >= 0 && rect.top <= window.innerHeight * 0.6 && rect.bottom <= window.innerHeight
+    if (!inComfortableView) {
+      const prefersReducedMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      el.scrollIntoView?.({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      })
+    }
+    el.focus?.({ preventScroll: true })
+  }, [focusFindingRequest, selectedFindingId])
 
   if (loading) {
     return (
@@ -367,163 +391,26 @@ export function TransactionDetailPage() {
         )}
         {resultsError && <ErrorState message={resultsError} onRetry={() => void loadResults(transaction.id)} />}
 
-        <Card>
-          <CardHeader>
-            <div>
-              <CardTitle>Linked documents</CardTitle>
-              <p className="mt-1 text-sm text-slate-500">
-                Processing status is a document state. Reconciliation status is shown separately above.
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent className="px-0 pb-0 pt-0">
-            <div className="overflow-x-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Role</th>
-                    <th>Document</th>
-                    <th>Processing status</th>
-                    <th>Extraction status</th>
-                    <th>Pages</th>
-                    <th>
-                      <span className="sr-only">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ROLE_ORDER.map((role) => {
-                    const doc = roleDoc(transaction, role)
-                    if (!doc) {
-                      return (
-                        <tr key={role}>
-                          <td className="font-medium text-slate-700">{ROLE_LABELS[role]}</td>
-                          <td colSpan={5}>
-                            <Badge tone="orange">Missing</Badge>
-                            <span className="ml-2 text-xs text-slate-500">
-                              This role has no linked document. Link one to complete the transaction.
-                            </span>
-                          </td>
-                        </tr>
-                      )
-                    }
-                    return (
-                      <tr key={role}>
-                        <td className="font-medium text-slate-700">{ROLE_LABELS[role]}</td>
-                        <td>
-                          <Link to={`/documents/${doc.id}`} className="link">
-                            {doc.original_filename}
-                          </Link>
-                          <p className="mt-0.5 text-xs text-slate-500">Document ID {doc.id}</p>
-                        </td>
-                        <td>
-                          <ProcessingStatusBadge status={doc.processing_status} />
-                        </td>
-                        <td>
-                          <ExtractionStatusBadge status={doc.extraction_status} />
-                        </td>
-                        <td>{doc.page_count ?? '—'}</td>
-                        <td>
-                          <div className="flex flex-wrap gap-1.5">
-                            <Link
-                              to={`/documents/${doc.id}`}
-                              className="inline-flex h-8 items-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50"
-                            >
-                              Review extraction
-                            </Link>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() =>
-                                setDocEvidence({
-                                  documentId: doc.id,
-                                  filename: doc.original_filename,
-                                  page: 1,
-                                  bbox: null,
-                                  label: 'First page',
-                                })
-                              }
-                            >
-                              <FileText className="h-3.5 w-3.5" />
-                              View source
-                            </Button>
-                          </div>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        </Card>
+        {result && transaction.status !== result.status && (
+          <Alert variant="warning" title={`Current transaction status: ${transaction.status}`}>
+            This saved run recorded status {result.status}. The transaction changed after the run (for example, a
+            linked document was deleted or links changed). Run reconciliation again to update the status.
+          </Alert>
+        )}
+        {result && result.missing_source_document_ids.length > 0 && (
+          <Alert variant="warning" title="Source documents were deleted after this run">
+            Document ID{result.missing_source_document_ids.length > 1 ? 's' : ''}{' '}
+            {result.missing_source_document_ids.join(', ')} no longer exist. Findings and amounts stay in history, but
+            page evidence for those documents is no longer available.
+          </Alert>
+        )}
 
         {result && (
           <>
-            <Card>
-              <CardHeader>
-                <div>
-                  <CardTitle>Reconciliation run</CardTitle>
-                  <p className="mt-1 text-sm text-slate-500">
-                    Saved run details and overall status. A new run is stored each time; earlier runs stay in history.
-                  </p>
-                </div>
-                <Badge tone={reconciliationStatusTone(result.status)} className="text-sm">
-                  {result.status}
-                </Badge>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <dl className="grid grid-cols-2 gap-x-5 gap-y-3 text-sm md:grid-cols-3 xl:grid-cols-6">
-                  <div>
-                    <dt className="field-label">Transaction reference</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">
-                      {result.transaction.reference || `Transaction #${result.transaction.id}`}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="field-label">Overall reconciliation status</dt>
-                    <dd className="mt-1">
-                      <ReconciliationStatusBadge status={result.status} />
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="field-label">Reconciliation run ID</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">#{result.run_id}</dd>
-                  </div>
-                  <div>
-                    <dt className="field-label">Run date</dt>
-                    <dd className="mt-0.5 text-slate-800">{formatDateTime(result.finished_at || result.created_at)}</dd>
-                  </div>
-                  <div>
-                    <dt className="field-label">Ruleset version</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">{result.ruleset_version}</dd>
-                  </div>
-                  <div>
-                    <dt className="field-label">Extractor version</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">{result.extractor_version ?? '—'}</dd>
-                  </div>
-                </dl>
-
-                {transaction.status !== result.status && (
-                  <Alert variant="warning" title={`Current transaction status: ${transaction.status}`}>
-                    This saved run recorded status {result.status}. The transaction changed after the run (for example, a
-                    linked document was deleted or links changed). Run reconciliation again to update the status.
-                  </Alert>
-                )}
-                {result.missing_source_document_ids.length > 0 && (
-                  <Alert variant="warning" title="Source documents were deleted after this run">
-                    Document ID{result.missing_source_document_ids.length > 1 ? 's' : ''}{' '}
-                    {result.missing_source_document_ids.join(', ')} no longer exist. Findings and amounts stay in history, but
-                    page evidence for those documents is no longer available.
-                  </Alert>
-                )}
-              </CardContent>
-            </Card>
-
             <div>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-slate-900">Result summary</h2>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600">
                   Findings: {result.summary.total_findings} total · {result.summary.open_findings} open ·{' '}
                   {result.summary.reviewed_findings} reviewed
                 </p>
@@ -531,120 +418,12 @@ export function TransactionDetailPage() {
               <ResultSummaryCards result={result} />
             </div>
 
-            <Card>
-              <CardHeader>
-                <div>
-                  <CardTitle>Line comparison</CardTitle>
-                  <p className="mt-1 text-sm text-slate-500">
-                    Values come from the saved run. The result shows why a line is marked Matched, Review, Discrepancy or
-                    Unmatched.
-                  </p>
-                </div>
-              </CardHeader>
-              <CardContent className="px-0 pb-0 pt-0">
-                {result.item_matches.length === 0 ? (
-                  <p className="px-5 py-8 text-center text-sm text-slate-500">
-                    No line comparison was made for this run. Check the findings below for missing or unextracted documents.
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Product</th>
-                          <th>PO</th>
-                          <th>GRN accepted</th>
-                          <th>Invoice</th>
-                          <th>Result</th>
-                          <th>Finding</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.item_matches.map((match) => {
-                          const label = groupResultLabel(match, result.findings)
-                          const linked = linkedFindings(match, result.findings)
-                          const product = lineProductLabel(match)
-                          return (
-                            <tr
-                              key={match.id}
-                              className={cn(
-                                selectedFindingId !== null &&
-                                  linked.some((finding) => finding.id === selectedFindingId) &&
-                                  'bg-indigo-50/50',
-                              )}
-                            >
-                              <td>
-                                <p className="font-medium text-slate-900">{product.name}</p>
-                                <p className="mt-0.5 text-xs text-slate-500">
-                                  {product.sku ? `SKU ${product.sku}` : 'No SKU'}
-                                  {match.method ? ` · match: ${match.method}${match.score ? ` (${match.score})` : ''}` : ''}
-                                </p>
-                              </td>
-                              <td>
-                                <p className="font-medium tabular-nums text-slate-800">{match.po?.quantity ?? '—'}</p>
-                                <p className="text-xs text-slate-500">
-                                  {match.po ? `${match.po.quantity ?? '—'} ${match.po.unit ?? ''} @ ${match.po.unit_price ?? '—'}` : 'No PO line'}
-                                </p>
-                              </td>
-                              <td>
-                                <p className="font-medium tabular-nums text-slate-800">{match.grn?.quantity ?? '—'}</p>
-                                <p className="text-xs text-slate-500">{match.grn?.unit ?? (match.grn ? '' : 'No GRN line')}</p>
-                              </td>
-                              <td>
-                                <p className="font-medium tabular-nums text-slate-800">{match.invoice?.quantity ?? '—'}</p>
-                                <p className="text-xs text-slate-500">
-                                  {match.invoice
-                                    ? `${match.invoice.quantity ?? '—'} ${match.invoice.unit ?? ''} @ ${match.invoice.unit_price ?? '—'}`
-                                    : 'No invoice line'}
-                                </p>
-                              </td>
-                              <td>
-                                <Badge tone={resultTone(label)}>{label}</Badge>
-                              </td>
-                              <td className="max-w-[280px]">
-                                {linked.length === 0 ? (
-                                  <span className="text-xs text-slate-400">No finding</span>
-                                ) : (
-                                  <div className="space-y-2">
-                                    {linked.map((finding) => (
-                                      <div key={finding.id}>
-                                        <p className="text-xs font-medium text-slate-800">
-                                          {findRuleLabel(finding.rule_id)}
-                                        </p>
-                                        <p className="mt-0.5 text-xs leading-5 text-slate-600">
-                                          {finding.explanation}
-                                        </p>
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          className="mt-1"
-                                          aria-label={`Open finding ${finding.id}`}
-                                          onClick={() => setSelectedFindingId(finding.id)}
-                                        >
-                                          Finding details
-                                          <ArrowRight className="h-3.5 w-3.5" />
-                                        </Button>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-
             <div>
               <h2 className="mb-3 text-base font-semibold text-slate-900">Findings</h2>
               {result.findings.length === 0 ? (
                 <Card>
                   <CardContent className="flex items-center gap-2 py-6 text-sm text-slate-600">
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
                     No findings were recorded for this run. The compared line items were consistent under ruleset{' '}
                     {result.ruleset_version}.
                   </CardContent>
@@ -681,8 +460,8 @@ export function TransactionDetailPage() {
                           <p className="mt-2 text-sm font-semibold text-slate-900">
                             {labelFor(FINDING_CATEGORY_LABELS, finding.category)}
                           </p>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            {findRuleLabel(finding.rule_id)} · rule {finding.rule_id}
+                          <p className="mt-0.5 text-xs text-slate-600">
+                            {findRuleLabel(finding.rule_id)}
                           </p>
                           <p className="mt-1.5 line-clamp-2 text-xs leading-5 text-slate-600">{finding.explanation}</p>
                         </button>
@@ -690,7 +469,11 @@ export function TransactionDetailPage() {
                     })}
                   </div>
 
-                  <div className="xl:col-span-3">
+                  <div
+                    ref={findingPanelRef}
+                    tabIndex={-1}
+                    className="scroll-mt-4 rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 xl:col-span-3"
+                  >
                     {selectedFinding ? (
                       <FindingDetailPanel
                         finding={selectedFinding}
@@ -703,12 +486,12 @@ export function TransactionDetailPage() {
                       />
                     ) : (
                       <Card>
-                        <CardContent className="flex flex-col items-center justify-center py-12 text-center">
-                          <ShieldAlert className="mb-2 h-7 w-7 text-slate-300" />
+                        <CardContent className="flex flex-col items-center justify-center py-10 text-center">
+                          <ShieldAlert className="mb-2 h-7 w-7 text-slate-300" aria-hidden="true" />
                           <p className="text-sm font-medium text-slate-700">Select a finding to open its details</p>
-                          <p className="mt-1 max-w-sm text-xs leading-5 text-slate-500">
-                            Each finding shows the rule, compared values, calculated difference, potentially affected amount,
-                            source documents and review history.
+                          <p className="mt-1 max-w-sm text-xs leading-5 text-slate-600">
+                            Each finding shows the explanation, compared values, calculated difference, potentially affected
+                            amount, source documents and review history.
                           </p>
                         </CardContent>
                       </Card>
@@ -721,12 +504,290 @@ export function TransactionDetailPage() {
             <Card>
               <CardHeader>
                 <div>
+                  <CardTitle>Line comparison</CardTitle>
+                  <p className="mt-1 text-sm text-slate-500">
+                    Values come from the saved run. The result shows why a line is marked Matched, Review, Discrepancy or
+                    Unmatched.
+                  </p>
+                </div>
+              </CardHeader>
+              <CardContent className="px-0 pb-0 pt-0">
+                {result.item_matches.length === 0 ? (
+                  <p className="px-5 py-8 text-center text-sm text-slate-600">
+                    No line comparison was made for this run. Check the findings above for missing or unextracted documents.
+                  </p>
+                ) : (
+                  <div className="relative overflow-x-auto">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th>PO</th>
+                          <th>GRN accepted</th>
+                          <th>Invoice</th>
+                          <th>Result</th>
+                          <th>Finding</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.item_matches.map((match) => {
+                          const label = groupResultLabel(match, result.findings)
+                          const linked = linkedFindings(match, result.findings)
+                          const product = lineProductLabel(match)
+                          const methodLabel = formatMatchMethod(match.method)
+                          const hasScore = match.score !== null && match.score !== undefined && match.score !== ''
+                          const hasMatchTech = Boolean(match.method || hasScore)
+                          return (
+                            <tr
+                              key={match.id}
+                              className={cn(
+                                selectedFindingId !== null &&
+                                  linked.some((finding) => finding.id === selectedFindingId) &&
+                                  'bg-indigo-50/50',
+                              )}
+                            >
+                              <td>
+                                <p className="font-medium text-slate-900">{product.name}</p>
+                                <p className="mt-0.5 text-xs text-slate-500">
+                                  {product.sku ? `SKU ${product.sku}` : 'No SKU'}
+                                  {methodLabel ? ` · ${methodLabel}` : ''}
+                                </p>
+                                {hasMatchTech && (
+                                  <details className="mt-1 text-xs text-slate-600">
+                                    <summary className="cursor-pointer select-none font-medium text-slate-600 hover:text-slate-900">
+                                      Technical details
+                                    </summary>
+                                    <dl className="mt-1 space-y-0.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700">
+                                      <div>
+                                        <dt className="inline text-slate-500">Match method: </dt>
+                                        <dd className="inline">{match.method ?? 'None'}</dd>
+                                      </div>
+                                      {hasScore && (
+                                        <div>
+                                          <dt className="inline text-slate-500">Score: </dt>
+                                          <dd className="inline">{match.score}</dd>
+                                        </div>
+                                      )}
+                                    </dl>
+                                  </details>
+                                )}
+                              </td>
+                              <td>
+                                <p className="font-medium tabular-nums text-slate-800">{match.po?.quantity ?? '—'}</p>
+                                <p className="text-xs text-slate-500">
+                                  {match.po ? `${match.po.quantity ?? '—'} ${match.po.unit ?? ''} @ ${match.po.unit_price ?? '—'}` : 'No PO line'}
+                                </p>
+                              </td>
+                              <td>
+                                <p className="font-medium tabular-nums text-slate-800">{match.grn?.quantity ?? '—'}</p>
+                                <p className="text-xs text-slate-500">{match.grn?.unit ?? (match.grn ? '' : 'No GRN line')}</p>
+                              </td>
+                              <td>
+                                <p className="font-medium tabular-nums text-slate-800">{match.invoice?.quantity ?? '—'}</p>
+                                <p className="text-xs text-slate-500">
+                                  {match.invoice
+                                    ? `${match.invoice.quantity ?? '—'} ${match.invoice.unit ?? ''} @ ${match.invoice.unit_price ?? '—'}`
+                                    : 'No invoice line'}
+                                </p>
+                              </td>
+                              <td>
+                                <Badge tone={resultTone(label)}>{label}</Badge>
+                              </td>
+                              <td className="max-w-[260px]">
+                                {linked.length === 0 ? (
+                                  <span className="text-xs text-slate-600">No finding</span>
+                                ) : (
+                                  <div className="space-y-2">
+                                    {linked.map((finding) => {
+                                      const hint = formatLineFindingHint(finding)
+                                      return (
+                                        <div key={finding.id}>
+                                          <p className="text-xs font-medium text-slate-800">
+                                            {findRuleLabel(finding.rule_id)}
+                                          </p>
+                                          {hint && (
+                                            <p className="mt-0.5 text-xs text-slate-600">{hint}</p>
+                                          )}
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            className="mt-1"
+                                            aria-label={`Open finding ${finding.id}`}
+                                            onClick={() => {
+                                              pendingFocusFindingRef.current = true
+                                              setSelectedFindingId(finding.id)
+                                              setFocusFindingRequest((count) => count + 1)
+                                            }}
+                                          >
+                                            Finding details
+                                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                          </Button>
+                                        </div>
+                                      )
+                                    })}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </>
+        )}
+
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Linked documents</CardTitle>
+              <p className="mt-1 text-sm text-slate-500">
+                Processing status is a document state. Reconciliation status is shown separately above.
+              </p>
+            </div>
+          </CardHeader>
+          <CardContent className="px-0 pb-0 pt-0">
+            <div className="relative overflow-x-auto">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Role</th>
+                    <th>Document</th>
+                    <th>Processing status</th>
+                    <th>Extraction status</th>
+                    <th>Pages</th>
+                    <th className="relative">
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ROLE_ORDER.map((role) => {
+                    const doc = roleDoc(transaction, role)
+                    if (!doc) {
+                      return (
+                        <tr key={role}>
+                          <td className="font-medium text-slate-700">{ROLE_LABELS[role]}</td>
+                          <td colSpan={5}>
+                            <Badge tone="orange">Missing</Badge>
+                            <span className="ml-2 text-xs text-slate-600">
+                              This role has no linked document. Link one to complete the transaction.
+                            </span>
+                          </td>
+                        </tr>
+                      )
+                    }
+                    return (
+                      <tr key={role}>
+                        <td className="font-medium text-slate-700">{ROLE_LABELS[role]}</td>
+                        <td>
+                          <Link to={`/documents/${doc.id}`} className="link">
+                            {doc.original_filename}
+                          </Link>
+                          <p className="mt-0.5 text-xs text-slate-500">Document ID {doc.id}</p>
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <ProcessingStatusBadge status={doc.processing_status} />
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <ExtractionStatusBadge status={doc.extraction_status} />
+                        </td>
+                        <td className="tabular-nums">{doc.page_count ?? '—'}</td>
+                        <td className="whitespace-nowrap">
+                          <div className="flex flex-wrap gap-1.5">
+                            <Link
+                              to={`/documents/${doc.id}`}
+                              className="inline-flex h-8 items-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                            >
+                              Review extraction
+                            </Link>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                setDocEvidence({
+                                  documentId: doc.id,
+                                  filename: doc.original_filename,
+                                  page: 1,
+                                  bbox: null,
+                                  label: 'First page',
+                                })
+                              }
+                            >
+                              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                              View source
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+
+        {result && (
+          <>
+            <Card>
+              <CardHeader>
+                <div>
+                  <CardTitle>Reconciliation run</CardTitle>
+                  <p className="mt-1 text-sm text-slate-500">
+                    Saved run details and overall status. A new run is stored each time; earlier runs stay in history.
+                  </p>
+                </div>
+                <Badge tone={reconciliationStatusTone(result.status)} className="text-sm">
+                  {result.status}
+                </Badge>
+              </CardHeader>
+              <CardContent>
+                <dl className="grid grid-cols-2 gap-x-5 gap-y-3 text-sm md:grid-cols-3 xl:grid-cols-6">
+                  <div>
+                    <dt className="field-label">Transaction reference</dt>
+                    <dd className="mt-0.5 font-medium text-slate-900">
+                      {result.transaction.reference || `Transaction #${result.transaction.id}`}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Overall reconciliation status</dt>
+                    <dd className="mt-1">
+                      <ReconciliationStatusBadge status={result.status} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Reconciliation run ID</dt>
+                    <dd className="mt-0.5 font-medium text-slate-900">#{result.run_id}</dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Run date</dt>
+                    <dd className="mt-0.5 text-slate-800">{formatDateTime(result.finished_at || result.created_at)}</dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Ruleset version</dt>
+                    <dd className="mt-0.5 font-medium text-slate-900">{result.ruleset_version}</dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Extractor version</dt>
+                    <dd className="mt-0.5 font-medium text-slate-900">{result.extractor_version ?? '—'}</dd>
+                  </div>
+                </dl>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <div>
                   <CardTitle>Important notice</CardTitle>
                 </div>
               </CardHeader>
               <CardContent>
                 <p className="text-sm leading-6 text-slate-700">{result.disclaimer}</p>
-                <p className="mt-2 text-xs leading-5 text-slate-500">
+                <p className="mt-2 text-xs leading-5 text-slate-600">
                   Potentially affected amount is an estimate for verification. It is not a confirmed loss. Accepting an
                   exception records a human decision and does not approve an invoice or trigger payment.
                 </p>
@@ -854,9 +915,7 @@ function FindingDetailPanel({
       <CardHeader>
         <div>
           <CardTitle>Finding details</CardTitle>
-          <p className="mt-1 text-sm text-slate-500">
-            {findRuleLabel(finding.rule_id)} · rule <span className="font-mono text-xs">{finding.rule_id}</span>
-          </p>
+          <p className="mt-1 text-sm text-slate-600">{findRuleLabel(finding.rule_id)}</p>
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Badge tone={finding.severity === 'high' ? 'rose' : 'amber'}>
@@ -866,16 +925,12 @@ function FindingDetailPanel({
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
+        <dl className="grid grid-cols-2 gap-3 text-sm">
           <div>
             <dt className="field-label">Finding category</dt>
             <dd className="mt-0.5 font-medium text-slate-800">
               {labelFor(FINDING_CATEGORY_LABELS, finding.category)}
             </dd>
-          </div>
-          <div>
-            <dt className="field-label">Rule ID</dt>
-            <dd className="mt-0.5 font-mono text-xs text-slate-800">{finding.rule_id}</dd>
           </div>
           <div>
             <dt className="field-label">Finding type</dt>
@@ -891,7 +946,7 @@ function FindingDetailPanel({
         {tableEntries.length > 0 && (
           <div>
             <p className="field-label mb-1.5">Compared values and calculated difference</p>
-            <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <div className="relative overflow-x-auto rounded-lg border border-slate-200">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -932,15 +987,17 @@ function FindingDetailPanel({
             </>
           ) : amountNotRepeated ? (
             <p className="mt-1 text-sm leading-5 text-slate-700">
-              Not repeated on this finding. The amount for this line is reported once under rule{' '}
-              <span className="font-mono text-xs">{String(reportedUnder ?? 'another finding')}</span>.
+              Not repeated on this finding. The amount for this line is reported once under{' '}
+              <span className="font-medium text-slate-900">
+                {reportedUnder ? findRuleLabel(String(reportedUnder)) : 'another finding'}
+              </span>.
             </p>
           ) : (
             <p className="mt-1 text-sm leading-5 text-slate-700">Not calculated for this finding.</p>
           )}
           {noteEntries.length > 0 && amountNotRepeated && !finding.potentially_affected_amount && (
-            <p className="mt-1 text-xs text-slate-500">
-              Amount not repeated: yes. Each line group is counted at most once in the run total.
+            <p className="mt-1 text-xs text-slate-600">
+              Each line group is counted at most once in the run total.
             </p>
           )}
         </div>
@@ -948,7 +1005,7 @@ function FindingDetailPanel({
         <div>
           <p className="field-label mb-1.5">Source document and page</p>
           {evidence.length === 0 ? (
-            <p className="text-sm text-slate-500">No page evidence is recorded for this finding.</p>
+            <p className="text-sm text-slate-600">No page evidence is recorded for this finding.</p>
           ) : (
             <ul className="space-y-2">
               {evidence.map((item, index) => {
@@ -964,10 +1021,9 @@ function FindingDetailPanel({
                   >
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-800">{label}</p>
-                      <p className="text-xs text-slate-500">
+                      <p className="text-xs text-slate-600">
                         {filename}
                         {item.page ? ` · page ${item.page}` : ''}
-                        {item.field_name ? ` · field ${item.field_name}` : ''}
                       </p>
                     </div>
                     {available && item.document_id && item.page ? (
@@ -984,7 +1040,7 @@ function FindingDetailPanel({
                           })
                         }
                       >
-                        <FileText className="h-3.5 w-3.5" />
+                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
                         View evidence
                       </Button>
                     ) : (
@@ -1001,13 +1057,13 @@ function FindingDetailPanel({
           <p className="field-label mb-2">Review</p>
           <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
             <div>
-              <dt className="text-xs text-slate-500">Review status</dt>
+              <dt className="text-xs text-slate-600">Review status</dt>
               <dd className="mt-0.5">
                 <ReviewStatusBadge status={finding.review_status} />
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-slate-500">Previous review decision</dt>
+              <dt className="text-xs text-slate-600">Previous review decision</dt>
               <dd className="mt-0.5 text-slate-800">
                 {finding.review_decision
                   ? labelFor(DECISION_LABELS, finding.review_decision)
@@ -1016,13 +1072,13 @@ function FindingDetailPanel({
             </div>
             {finding.review_reason && (
               <div className="sm:col-span-2">
-                <dt className="text-xs text-slate-500">Recorded reason</dt>
+                <dt className="text-xs text-slate-600">Recorded reason</dt>
                 <dd className="mt-0.5 text-slate-800">{finding.review_reason}</dd>
               </div>
             )}
             {finding.reviewed_by && (
               <div className="sm:col-span-2">
-                <dt className="text-xs text-slate-500">Recorded by</dt>
+                <dt className="text-xs text-slate-600">Recorded by</dt>
                 <dd className="mt-0.5 text-slate-800">
                   {finding.reviewed_by}
                   {finding.reviewed_at ? ` · ${formatDateTime(finding.reviewed_at)}` : ''}
@@ -1030,9 +1086,9 @@ function FindingDetailPanel({
               </div>
             )}
             <div className="sm:col-span-2">
-              <dt className="text-xs text-slate-500">Previous decisions and history</dt>
+              <dt className="text-xs text-slate-600">Previous decisions and history</dt>
               {finding.review_history.length === 0 ? (
-                <dd className="mt-0.5 text-slate-500">No review decisions recorded yet.</dd>
+                <dd className="mt-0.5 text-slate-600">No review decisions recorded yet.</dd>
               ) : (
                 <dd className="mt-1">
                   <ol className="space-y-2">
@@ -1050,7 +1106,7 @@ function FindingDetailPanel({
                           <p className="font-medium text-slate-800">
                             {event.action.replace(/_/g, ' ')} · {decisionBefore} → {decisionAfter}
                           </p>
-                          <p className="mt-0.5 text-slate-500">
+                          <p className="mt-0.5 text-slate-600">
                             {formatDateTime(event.timestamp)} · {event.actor}
                             {event.reason ? ` · ${event.reason}` : ''}
                           </p>
@@ -1088,7 +1144,7 @@ function FindingDetailPanel({
               </Button>
               <Button size="sm" disabled={busy} onClick={() => onSubmit('accepted_exception')}>
                 {reviewBusy === 'accepted_exception' && <Spinner />}
-                Accept authorised exception
+                Accept exception
               </Button>
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => onSubmit('false_positive')}>
                 {reviewBusy === 'false_positive' && <Spinner />}
@@ -1107,6 +1163,52 @@ function FindingDetailPanel({
             </p>
           </div>
         </div>
+
+        <details className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+          <summary className="cursor-pointer font-medium text-slate-700 hover:text-slate-900">
+            Technical details
+          </summary>
+          <dl className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <dt className="text-slate-600">Rule ID</dt>
+              <dd className="mt-0.5 font-mono text-slate-800">{finding.rule_id}</dd>
+            </div>
+            <div>
+              <dt className="text-slate-600">Finding ID</dt>
+              <dd className="mt-0.5 font-mono text-slate-800">#{finding.id}</dd>
+            </div>
+            {reportedUnder !== undefined && reportedUnder !== null && (
+              <div>
+                <dt className="text-slate-600">Amount reported under</dt>
+                <dd className="mt-0.5 font-mono text-slate-800">{String(reportedUnder)}</dd>
+              </div>
+            )}
+            {evidence.some((item) => item.document_id !== undefined && item.document_id !== null) && (
+              <div>
+                <dt className="text-slate-600">Source document IDs</dt>
+                <dd className="mt-0.5 font-mono text-slate-800">
+                  {Array.from(
+                    new Set(
+                      evidence
+                        .map((item) => item.document_id)
+                        .filter((id): id is number => id !== undefined && id !== null),
+                    ),
+                  ).join(', ')}
+                </dd>
+              </div>
+            )}
+            {evidence.some((item) => item.field_name) && (
+              <div className="sm:col-span-2">
+                <dt className="text-slate-600">Source field keys</dt>
+                <dd className="mt-0.5 font-mono text-slate-800">
+                  {Array.from(
+                    new Set(evidence.map((item) => item.field_name).filter((name): name is string => Boolean(name))),
+                  ).join(', ')}
+                </dd>
+              </div>
+            )}
+          </dl>
+        </details>
       </CardContent>
     </Card>
   )

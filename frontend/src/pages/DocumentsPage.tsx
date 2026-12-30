@@ -1,12 +1,11 @@
 import * as React from 'react'
 import { Link } from 'react-router-dom'
 import {
-  AlertTriangle,
-  FileText,
   FileUp,
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
 import {
   correctDocumentType,
@@ -21,9 +20,7 @@ import type { DocumentOut, DocumentType } from '../lib/types'
 import {
   DOCUMENT_TYPE_LABELS,
   formatBytes,
-  formatDateTime,
   labelFor,
-  processingStatusTone,
 } from '../lib/labels'
 import { useHealth } from '../components/AppContext'
 import { Alert } from '../components/ui/alert'
@@ -64,12 +61,14 @@ export function DocumentsPage() {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
   const [focusDocId, setFocusDocId] = React.useState<number | null>(null)
+  const [scrollDetailsRequest, setScrollDetailsRequest] = React.useState(0)
 
   const [dragActive, setDragActive] = React.useState(false)
   const [uploading, setUploading] = React.useState(false)
   const [uploadProgress, setUploadProgress] = React.useState(0)
   const [uploadError, setUploadError] = React.useState<string | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+  const detailsRef = React.useRef<HTMLDivElement | null>(null)
 
   const [activeJobs, setActiveJobs] = React.useState<Record<number, number | undefined>>({})
   const activeJobsRef = React.useRef<Record<number, number | undefined>>({})
@@ -91,6 +90,19 @@ export function DocumentsPage() {
   React.useEffect(() => {
     if (focusDoc) setTypeDraft(focusDoc.document_type)
   }, [focusDoc?.id, focusDoc?.document_type])
+
+  React.useEffect(() => {
+    if (scrollDetailsRequest === 0 || focusDocId === null) return
+    const el = detailsRef.current
+    if (!el) return
+    const prefersReducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el.scrollIntoView?.({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      block: 'nearest',
+    })
+  }, [scrollDetailsRequest, focusDocId])
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -249,342 +261,336 @@ export function DocumentsPage() {
         description="Upload purchase orders, goods receipt notes and supplier invoices. Files are stored locally and served only through the local API."
       />
 
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-        <div className="space-y-4 xl:col-span-2">
-          <Card>
-            <CardHeader>
-              <div>
-                <CardTitle>Upload a document</CardTitle>
-                <p className="mt-1 text-sm text-slate-500">
-                  PDF, PNG or JPEG up to {(health.max_upload_bytes / (1024 * 1024)).toFixed(1)} MB. Document type is predicted from the file and can be corrected.
-                </p>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div
-                onDragOver={(event) => {
-                  event.preventDefault()
-                  setDragActive(true)
-                }}
-                onDragLeave={() => setDragActive(false)}
-                onDrop={(event) => {
-                  event.preventDefault()
-                  setDragActive(false)
-                  const file = event.dataTransfer?.files?.[0]
-                  void handleFile(file)
-                }}
-                className={cn(
-                  'flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors',
-                  dragActive ? 'border-indigo-400 bg-indigo-50' : 'border-slate-300 bg-slate-50/60',
-                )}
-              >
-                <FileUp className="mb-2 h-8 w-8 text-slate-400" aria-hidden="true" />
-                <p className="text-sm font-medium text-slate-800">Drag and drop a PDF, PNG or JPEG here</p>
-                <p className="mt-1 text-xs text-slate-500">or choose a file from this computer</p>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
-                  className="sr-only"
-                  aria-label="Choose a document file"
-                  onChange={(event) => void handleFile(event.target.files?.[0])}
-                />
-                <Button className="mt-4" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
-                  {uploading ? <Spinner /> : <Upload className="h-4 w-4" />}
-                  {uploading ? 'Uploading…' : 'Choose file'}
-                </Button>
-              </div>
-              {uploading && (
-                <div className="mt-3">
-                  <Progress value={uploadProgress} label={`Uploading… ${uploadProgress}%`} />
-                </div>
-              )}
-              {uploadError && (
-                <Alert variant="danger" title="Upload failed" className="mt-3">
-                  {uploadError}
-                </Alert>
-              )}
-              <p className="mt-3 text-xs text-slate-500">
-                After upload, processing starts once. Scanned PDFs and images need OCR, which is not included in this version.
+      <div className="space-y-5">
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Upload a document</CardTitle>
+              <p className="mt-1 text-sm text-slate-500">
+                PDF, PNG or JPEG up to {(health.max_upload_bytes / (1024 * 1024)).toFixed(1)} MB. Document type is predicted from the file and can be corrected.
               </p>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <div>
-                <CardTitle>Stored documents</CardTitle>
-                <p className="mt-1 text-sm text-slate-500">
-                  Processing status and extraction status are shown separately from any reconciliation status.
-                </p>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Refresh
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div
+              onDragOver={(event) => {
+                event.preventDefault()
+                setDragActive(true)
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(event) => {
+                event.preventDefault()
+                setDragActive(false)
+                const file = event.dataTransfer?.files?.[0]
+                void handleFile(file)
+              }}
+              className={cn(
+                'relative flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors',
+                dragActive ? 'border-indigo-400 bg-indigo-50' : 'border-slate-300 bg-slate-50/60',
+              )}
+            >
+              <FileUp className="mb-2 h-7 w-7 text-slate-400" aria-hidden="true" />
+              <p className="text-sm font-medium text-slate-800">Drag and drop a PDF, PNG or JPEG here</p>
+              <p className="mt-1 text-xs text-slate-600">or choose a file from this computer</p>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+                className="sr-only"
+                aria-label="Choose a document file"
+                onChange={(event) => void handleFile(event.target.files?.[0])}
+              />
+              <Button className="mt-3" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+                {uploading ? <Spinner /> : <Upload className="h-4 w-4" />}
+                {uploading ? 'Uploading…' : 'Choose file'}
               </Button>
-            </CardHeader>
-            <CardContent className="px-0 pb-0 pt-0">
-              {loading && (
-                <div className="p-4">
-                  <LoadingState label="Loading documents…" />
-                </div>
-              )}
-              {!loading && error && (
-                <div className="p-4">
-                  <ErrorState message={error} onRetry={() => void load()} />
-                </div>
-              )}
-              {!loading && !error && docs.length === 0 && (
-                <div className="px-5 py-10 text-center text-sm text-slate-500">
-                  No documents are stored yet. Upload a PDF, PNG or JPEG to begin.
-                </div>
-              )}
-              {!loading && !error && docs.length > 0 && (
-                <div className="overflow-x-auto">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>File</th>
-                        <th>Document type</th>
-                        <th>Processing status</th>
-                        <th>Extraction status</th>
-                        <th>Pages</th>
-                        <th>Linked transaction</th>
-                        <th>
-                          <span className="sr-only">Actions</span>
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {docs.map((doc) => {
-                        const jobActive = activeJobs[doc.id] !== undefined || isBusy(doc)
-                        const isSelected = focusDocId === doc.id
-                        return (
-                          <tr key={doc.id} className={isSelected ? 'bg-indigo-50/50' : undefined}>
-                            <td>
-                              <p className="max-w-[220px] truncate font-medium text-slate-900" title={doc.original_filename}>
-                                {doc.original_filename}
-                              </p>
-                              <p className="mt-0.5 text-xs text-slate-500">
-                                ID {doc.id} · {formatBytes(doc.size_bytes)} · {doc.media_type.replace('application/', '').replace('image/', '').toUpperCase()}
-                              </p>
-                            </td>
-                            <td>
-                              <Badge tone={doc.doc_type_source === 'user' ? 'indigo' : 'slate'}>
-                                {labelFor(DOCUMENT_TYPE_LABELS, doc.document_type)}
-                              </Badge>
-                              {doc.doc_type_source === 'user' && doc.predicted_document_type !== doc.document_type && (
-                                <p className="mt-1 text-xs text-slate-500">
-                                  Corrected from {labelFor(DOCUMENT_TYPE_LABELS, doc.predicted_document_type)}
-                                </p>
-                              )}
-                            </td>
-                            <td>
-                              <ProcessingStatusBadge status={doc.processing_status} />
-                            </td>
-                            <td>
-                              <ExtractionStatusBadge status={doc.extraction_status} />
-                              {requiresOcrMessage(doc) && (
-                                <p className="mt-1 text-xs text-amber-800">OCR not included</p>
-                              )}
-                            </td>
-                            <td>{doc.page_count ?? '—'}</td>
-                            <td>
-                              {doc.transaction_id ? (
-                                <Link to={`/transactions/${doc.transaction_id}`} className="link">
-                                  Transaction #{doc.transaction_id}
-                                </Link>
-                              ) : (
-                                <span className="text-slate-400">Not linked</span>
-                              )}
-                            </td>
-                            <td>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Button size="sm" variant="outline" onClick={() => setFocusDocId(doc.id)}>
-                                  Inspect
-                                </Button>
-                                {doc.extraction_status === 'extracted' && (
-                                  <Link
-                                    to={`/documents/${doc.id}`}
-                                    className="inline-flex h-8 items-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50"
-                                  >
-                                    Review
-                                  </Link>
-                                )}
-                                {!jobActive &&
-                                  (doc.processing_status === 'uploaded' ||
-                                    (doc.processing_status === 'failed' && doc.extraction_status !== 'requires_ocr' && !doc.needs_ocr)) && (
-                                    <Button size="sm" variant="outline" onClick={() => void startProcessing(doc.id)}>
-                                      {doc.processing_status === 'failed' ? 'Retry' : 'Process'}
-                                    </Button>
-                                  )}
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  aria-label={`Remove ${doc.original_filename}`}
-                                  className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                                  onClick={() => {
-                                    setDeleteTarget(doc)
-                                    setDeleteReason('')
-                                    setDeleteError(null)
-                                  }}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                  Remove
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
-
-        <div>
-          <Card className="xl:sticky xl:top-4">
-            <CardHeader>
-              <div>
-                <CardTitle>Document details</CardTitle>
-                <p className="mt-1 text-sm text-slate-500">
-                  Metadata, type correction and processing status for the selected upload.
-                </p>
+            </div>
+            {uploading && (
+              <div className="mt-3">
+                <Progress value={uploadProgress} label={`Uploading… ${uploadProgress}%`} />
               </div>
-            </CardHeader>
-            <CardContent>
-              {!focusDoc ? (
-                <div className="flex flex-col items-center py-8 text-center">
-                  <FileText className="mb-2 h-8 w-8 text-slate-300" aria-hidden="true" />
-                  <p className="text-sm font-medium text-slate-700">No document selected</p>
-                  <p className="mt-1 text-xs leading-5 text-slate-500">
-                    Upload a file or choose Inspect on a stored document to see its details.
+            )}
+            {uploadError && (
+              <Alert variant="danger" title="Upload failed" className="mt-3">
+                {uploadError}
+              </Alert>
+            )}
+            <p className="mt-3 text-xs text-slate-600">
+              After upload, processing starts automatically. Scanned PDFs and images need OCR, which is not included in this version.
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Stored documents</CardTitle>
+              <p className="mt-1 text-sm text-slate-500">
+                Processing status and extraction status are shown separately from any reconciliation status.
+              </p>
+            </div>
+            <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </Button>
+          </CardHeader>
+          <CardContent className="px-0 pb-0 pt-0">
+            {loading && (
+              <div className="p-4">
+                <LoadingState label="Loading documents…" />
+              </div>
+            )}
+            {!loading && error && (
+              <div className="p-4">
+                <ErrorState message={error} onRetry={() => void load()} />
+              </div>
+            )}
+            {!loading && !error && docs.length === 0 && (
+              <div className="px-5 py-10 text-center text-sm text-slate-600">
+                No documents are stored yet. Upload a PDF, PNG or JPEG to begin.
+              </div>
+            )}
+            {!loading && !error && docs.length > 0 && (
+              <div className="relative overflow-x-auto">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th className="px-2.5">File</th>
+                      <th className="px-2.5">Type</th>
+                      <th className="px-2.5">Processing</th>
+                      <th className="px-2.5">Extraction</th>
+                      <th className="px-2.5">Pages</th>
+                      <th className="px-2.5">Transaction</th>
+                      <th className="relative px-2.5">
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {docs.map((doc) => {
+                      const jobActive = activeJobs[doc.id] !== undefined || isBusy(doc)
+                      const isSelected = focusDocId === doc.id
+                      return (
+                        <tr key={doc.id} className={isSelected ? 'bg-indigo-50/50' : undefined}>
+                          <td className="px-2.5">
+                            <p className="max-w-[210px] truncate font-medium text-slate-900" title={doc.original_filename}>
+                              {doc.original_filename}
+                            </p>
+                            <p className="mt-0.5 text-xs text-slate-500">
+                              ID {doc.id} · {formatBytes(doc.size_bytes)} · {doc.media_type.replace('application/', '').replace('image/', '').toUpperCase()}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-2.5">
+                            <Badge tone={doc.doc_type_source === 'user' ? 'indigo' : 'slate'}>
+                              {labelFor(DOCUMENT_TYPE_LABELS, doc.document_type)}
+                            </Badge>
+                            {doc.doc_type_source === 'user' && doc.predicted_document_type !== doc.document_type && (
+                              <p className="mt-1 text-xs text-slate-500">
+                                Corrected from {labelFor(DOCUMENT_TYPE_LABELS, doc.predicted_document_type)}
+                              </p>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-2.5">
+                            <ProcessingStatusBadge status={doc.processing_status} />
+                          </td>
+                          <td className="whitespace-nowrap px-2.5">
+                            <ExtractionStatusBadge status={doc.extraction_status} />
+                            {requiresOcrMessage(doc) && (
+                              <p className="mt-1 text-xs text-amber-800">OCR not included</p>
+                            )}
+                          </td>
+                          <td className="px-2.5 tabular-nums">{doc.page_count ?? '—'}</td>
+                          <td className="whitespace-nowrap px-2.5">
+                            {doc.transaction_id ? (
+                              <Link to={`/transactions/${doc.transaction_id}`} className="link">
+                                Transaction #{doc.transaction_id}
+                              </Link>
+                            ) : (
+                              <span className="text-slate-600">Not linked</span>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-2.5">
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="px-2.5"
+                                onClick={() => {
+                                  setFocusDocId(doc.id)
+                                  setScrollDetailsRequest((count) => count + 1)
+                                }}
+                              >
+                                Inspect
+                              </Button>
+                              {doc.extraction_status === 'extracted' && (
+                                <Link
+                                  to={`/documents/${doc.id}`}
+                                  className="inline-flex h-8 items-center rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                                >
+                                  Review
+                                </Link>
+                              )}
+                              {!jobActive &&
+                                (doc.processing_status === 'uploaded' ||
+                                  (doc.processing_status === 'failed' && doc.extraction_status !== 'requires_ocr' && !doc.needs_ocr)) && (
+                                  <Button size="sm" variant="outline" className="px-2.5" onClick={() => void startProcessing(doc.id)}>
+                                    {doc.processing_status === 'failed' ? 'Retry' : 'Process'}
+                                  </Button>
+                                )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Remove ${doc.original_filename}`}
+                                className="px-2 text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                                onClick={() => {
+                                  setDeleteTarget(doc)
+                                  setDeleteReason('')
+                                  setDeleteError(null)
+                                }}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                Remove
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {focusDoc && (
+          <div ref={detailsRef}>
+            <Card>
+              <CardHeader>
+                <div>
+                  <CardTitle>Document details</CardTitle>
+                  <p className="mt-1 text-sm text-slate-500">
+                    Metadata, type correction and processing status for the selected upload.
                   </p>
                 </div>
-              ) : (
-                <div className="space-y-4">
-                  <dl className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-sm">
-                    <div>
-                      <dt className="field-label">Filename</dt>
-                      <dd className="mt-0.5 break-all font-medium text-slate-900">{focusDoc.original_filename}</dd>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <dt className="field-label">Document ID</dt>
-                        <dd className="mt-0.5 text-slate-800">#{focusDoc.id}</dd>
-                      </div>
-                      <div>
-                        <dt className="field-label">File type</dt>
-                        <dd className="mt-0.5 text-slate-800">{focusDoc.media_type}</dd>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <dt className="field-label">Predicted type</dt>
-                        <dd className="mt-0.5 text-slate-800">
-                          {labelFor(DOCUMENT_TYPE_LABELS, focusDoc.predicted_document_type)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="field-label">Corrected type</dt>
-                        <dd className="mt-0.5 text-slate-800">
-                          {focusDoc.doc_type_source === 'user'
-                            ? labelFor(DOCUMENT_TYPE_LABELS, focusDoc.corrected_document_type || focusDoc.document_type)
-                            : 'Not corrected'}
-                        </dd>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <dt className="field-label">Processing status</dt>
-                        <dd className="mt-1">
-                          <ProcessingStatusBadge status={focusDoc.processing_status} />
-                          {processing && <Spinner className="ml-1 inline h-3.5 w-3.5 text-slate-500" />}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="field-label">Extraction status</dt>
-                        <dd className="mt-1">
-                          <ExtractionStatusBadge status={focusDoc.extraction_status} />
-                        </dd>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <dt className="field-label">Page count</dt>
-                        <dd className="mt-0.5 text-slate-800">
-                          {focusDoc.page_count !== null ? focusDoc.page_count : 'Not known yet'}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="field-label">File size</dt>
-                        <dd className="mt-0.5 text-slate-800">{formatBytes(focusDoc.size_bytes)}</dd>
-                      </div>
-                    </div>
-                  </dl>
-
-                  {focusDoc.classification_evidence && focusDoc.classification_evidence.length > 0 && (
-                    <p className="text-xs leading-5 text-slate-500">
-                      Type prediction used these keywords: {focusDoc.classification_evidence.join(', ')}.
-                    </p>
-                  )}
-
-                  {requiresOcrMessage(focusDoc) && (
-                    <Alert variant="warning" title="OCR is not included in this version">
-                      Native text extraction is not available for this file. LedgerLens does not include OCR yet, so scanned
-                      PDFs and image files cannot be extracted automatically. The file is stored, but no values were extracted.
-                    </Alert>
-                  )}
-
-                  {focusDoc.error_message && !requiresOcrMessage(focusDoc) && (
-                    <Alert variant="danger" title="Processing failed">
-                      {focusDoc.error_message}
-                    </Alert>
-                  )}
-
-                  {focusDoc.corrected_document_type === null && focusDoc.doc_type_source === 'user' && (
-                    <p className="text-xs text-slate-500">
-                      The type was corrected by the local user. The original prediction is kept above.
-                    </p>
-                  )}
-
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                    <label htmlFor="document-type-select" className="field-label">
-                      Correct document type
-                    </label>
-                    <div className="mt-1.5 flex gap-2">
-                      <select
-                        id="document-type-select"
-                        className="select-base"
-                        value={typeDraft}
-                        onChange={(event) => setTypeDraft(event.target.value)}
-                        disabled={savingType}
-                      >
-                        {DOCUMENT_TYPE_OPTIONS.map((value) => (
-                          <option key={value} value={value}>
-                            {DOCUMENT_TYPE_LABELS[value]}
-                          </option>
-                        ))}
-                      </select>
-                      <Button
-                        size="sm"
-                        onClick={() => void saveType()}
-                        disabled={savingType || typeDraft === focusDoc.document_type}
-                      >
-                        {savingType && <Spinner />}
-                        Save type
-                      </Button>
-                    </div>
-                    {typeError && (
-                      <Alert variant="danger" className="mt-2">
-                        {typeError}
-                      </Alert>
-                    )}
+                <Button size="sm" variant="ghost" onClick={() => setFocusDocId(null)} aria-label="Close document details">
+                  <X className="h-4 w-4" aria-hidden="true" />
+                  Close details
+                </Button>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <dl className="grid grid-cols-1 gap-x-5 gap-y-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="sm:col-span-2">
+                    <dt className="field-label">Filename</dt>
+                    <dd className="mt-0.5 break-all font-medium text-slate-900">{focusDoc.original_filename}</dd>
                   </div>
+                  <div>
+                    <dt className="field-label">Document ID</dt>
+                    <dd className="mt-0.5 text-slate-800">#{focusDoc.id}</dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">File type</dt>
+                    <dd className="mt-0.5 text-slate-800">{focusDoc.media_type}</dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Predicted type</dt>
+                    <dd className="mt-0.5 text-slate-800">
+                      {labelFor(DOCUMENT_TYPE_LABELS, focusDoc.predicted_document_type)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Corrected type</dt>
+                    <dd className="mt-0.5 text-slate-800">
+                      {focusDoc.doc_type_source === 'user'
+                        ? labelFor(DOCUMENT_TYPE_LABELS, focusDoc.corrected_document_type || focusDoc.document_type)
+                        : 'Not corrected'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Processing status</dt>
+                    <dd className="mt-1">
+                      <ProcessingStatusBadge status={focusDoc.processing_status} />
+                      {processing && <Spinner className="ml-1 inline h-3.5 w-3.5 text-slate-500" />}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Extraction status</dt>
+                    <dd className="mt-1">
+                      <ExtractionStatusBadge status={focusDoc.extraction_status} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">Page count</dt>
+                    <dd className="mt-0.5 text-slate-800">
+                      {focusDoc.page_count !== null ? focusDoc.page_count : 'Not known yet'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="field-label">File size</dt>
+                    <dd className="mt-0.5 text-slate-800">{formatBytes(focusDoc.size_bytes)}</dd>
+                  </div>
+                </dl>
 
+                {focusDoc.classification_evidence && focusDoc.classification_evidence.length > 0 && (
+                  <p className="text-xs leading-5 text-slate-600">
+                    Type prediction used these keywords: {focusDoc.classification_evidence.join(', ')}.
+                  </p>
+                )}
+
+                {requiresOcrMessage(focusDoc) && (
+                  <Alert variant="warning" title="OCR is not included in this version">
+                    Native text extraction is not available for this file. LedgerLens does not include OCR yet, so scanned
+                    PDFs and image files cannot be extracted automatically. The file is stored, but no values were extracted.
+                  </Alert>
+                )}
+
+                {focusDoc.error_message && !requiresOcrMessage(focusDoc) && (
+                  <Alert variant="danger" title="Processing failed">
+                    {focusDoc.error_message}
+                  </Alert>
+                )}
+
+                {focusDoc.corrected_document_type === null && focusDoc.doc_type_source === 'user' && (
+                  <p className="text-xs text-slate-600">
+                    The type was corrected by the local user. The original prediction is kept above.
+                  </p>
+                )}
+
+                <div className="max-w-md rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <label htmlFor="document-type-select" className="field-label">
+                    Correct document type
+                  </label>
+                  <div className="mt-1.5 flex gap-2">
+                    <select
+                      id="document-type-select"
+                      className="select-base"
+                      value={typeDraft}
+                      onChange={(event) => setTypeDraft(event.target.value)}
+                      disabled={savingType}
+                    >
+                      {DOCUMENT_TYPE_OPTIONS.map((value) => (
+                        <option key={value} value={value}>
+                          {DOCUMENT_TYPE_LABELS[value]}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      size="sm"
+                      onClick={() => void saveType()}
+                      disabled={savingType || typeDraft === focusDoc.document_type}
+                    >
+                      {savingType && <Spinner />}
+                      Save type
+                    </Button>
+                  </div>
+                  {typeError && (
+                    <Alert variant="danger" className="mt-2">
+                      {typeError}
+                    </Alert>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
                   <div className="flex flex-wrap gap-2">
                     {focusDoc.extraction_status === 'extracted' && (
                       <Link
@@ -614,35 +620,25 @@ export function DocumentsPage() {
                       Open original file
                     </a>
                   </div>
-
-                  <div className="border-t border-slate-100 pt-3">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                      onClick={() => {
-                        setDeleteTarget(focusDoc)
-                        setDeleteReason('')
-                        setDeleteError(null)
-                      }}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Remove document
-                    </Button>
-                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                    onClick={() => {
+                      setDeleteTarget(focusDoc)
+                      setDeleteReason('')
+                      setDeleteError(null)
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Remove document
+                  </Button>
                 </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
+              </CardContent>
+            </Card>
+          </div>
+        )}
       </div>
-
-      {focusDoc && requiresOcrMessage(focusDoc) && (
-        <div className="mt-3 flex items-center gap-1.5 text-xs text-amber-800">
-          <AlertTriangle className="h-3.5 w-3.5" />
-          Extraction is not available for this file because OCR is not included.
-        </div>
-      )}
 
       <ConfirmDialog
         open={deleteTarget !== null}

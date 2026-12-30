@@ -1,3 +1,4 @@
+import { formatINR } from './labels'
 import type {
   EvidenceItem,
   ExtractedField,
@@ -219,6 +220,28 @@ export function lineProductLabel(match: ItemMatch): { name: string; sku: string 
     match.po?.description || source?.description || match.grn?.description || 'Unnamed line item'
   const sku = match.po?.sku || source?.sku || match.grn?.sku || null
   return { name: description, sku }
+}
+
+export function formatLineFindingHint(finding: Finding): string | null {
+  const parts: string[] = []
+  const values =
+    finding.compared_values && !Array.isArray(finding.compared_values) && typeof finding.compared_values === 'object'
+      ? (finding.compared_values as Record<string, unknown>)
+      : null
+  const diff = values?.difference
+  const diffPerUnit = values?.difference_per_unit
+  const hasDiff = diff !== undefined && diff !== null && String(diff).trim() !== ''
+  const hasDiffPerUnit = diffPerUnit !== undefined && diffPerUnit !== null && String(diffPerUnit).trim() !== ''
+  if (hasDiff) {
+    parts.push(`Difference: ${String(diff).trim()}`)
+  } else if (hasDiffPerUnit) {
+    parts.push(`${formatINR(String(diffPerUnit).trim())} per unit`)
+  }
+  if (finding.potentially_affected_amount) {
+    const formattedAmount = formatINR(finding.potentially_affected_amount)
+    parts.push(hasDiffPerUnit && !hasDiff ? `Affected: ${formattedAmount}` : formattedAmount)
+  }
+  return parts.length ? parts.join(' · ') : null
 }
 
 export function extractionHasConflicts(extraction: { fields: ExtractedField[]; line_items: LineItem[] }): boolean {

@@ -124,7 +124,7 @@ export function TransactionsPage() {
             </div>
           </CardHeader>
           <CardContent className="px-0 pb-0 pt-0">
-            <div className="overflow-x-auto">
+            <div className="relative overflow-x-auto">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -134,7 +134,7 @@ export function TransactionsPage() {
                     <th>Documents</th>
                     <th>Latest run</th>
                     <th>Updated</th>
-                    <th>
+                    <th className="relative">
                       <span className="sr-only">Actions</span>
                     </th>
                   </tr>
@@ -148,7 +148,7 @@ export function TransactionsPage() {
                         </Link>
                         <p className="mt-0.5 text-xs text-slate-500">ID {transaction.id}</p>
                       </td>
-                      <td>{transaction.supplier_name || <span className="text-slate-400">Not set</span>}</td>
+                      <td>{transaction.supplier_name || <span className="text-slate-600">Not set</span>}</td>
                       <td>
                         <ReconciliationStatusBadge status={transaction.status} />
                         {transaction.missing_document_types.length > 0 && (
