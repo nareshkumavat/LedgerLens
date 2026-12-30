@@ -26,7 +26,7 @@ A two-way check (PO vs. Invoice) shows `100 = 100` and misses the shortage. A th
 
 LedgerLens deliberately separates:
 
-- **Document extraction (reading):** Keyword-based classification, layout-aware native PDF text/table extraction using PyMuPDF, and RapidFuzz description similarity during line matching.
+- **Document reading & matching (deterministic / heuristic):** Keyword-weighted document classification, layout-aware native PDF text/table parsing using PyMuPDF, and RapidFuzz description similarity during line matching. **No LLM or machine-learning model is currently integrated** (classification, extraction, and matching do not call ML models or external AI APIs).
 - **Deterministic reconciliation (checking):** Pure, unit-tested business rules using Python `Decimal` arithmetic (never binary floating-point) to compare quantities, units, unit prices, line arithmetic, and document totals.
 
 A flagged discrepancy means **review required**—it does not prove fraud, nor is an accepted exception treated as proof of compliance.
@@ -129,12 +129,13 @@ Exact pinned versions live in [`backend/requirements.txt`](backend/requirements.
 
 ### Prerequisites
 
-Verified on this development environment:
-
-- **Windows** (PowerShell 5.1+)
-- **Python 3.11.x** (verified with `Python 3.11.9`; `backend/requirements.txt` pins wheels used on Python 3.11)
-- **Node.js & npm** (verified with `Node.js v24.19.0` and `npm 11.16.0`; Vite `5.4.11` and Vitest `2.1.8` require Node 18+)
-- **Git** (optional if downloading an archive; verified with `git 2.45.2.windows.1`)
+| Tool | Declared minimum | Tested version (Windows AMD64) |
+|---|---|---|
+| Python | `>=3.11` (from `fastapi`, `uvicorn`, `sqlalchemy`, `pymupdf`, `python-multipart`, `rapidfuzz` metadata) | `Python 3.11.9` |
+| Node.js | `^18.0.0 \|\| >=20.0.0` (from `vite 5.4.11` and `vitest 2.1.8` `engines`) | `Node.js v24.19.0` |
+| npm | bundled with Node.js | `npm 11.16.0` |
+| Git | optional if downloading an archive | `git 2.45.2.windows.1` |
+| Shell | Windows PowerShell 5.1+ | Windows PowerShell |
 
 ### Fresh Installation
 
@@ -156,7 +157,9 @@ npm run build
 cd ..
 ```
 
-*(Optional — only needed to regenerate or validate the synthetic sample PDFs:)*
+### Generate Synthetic Demo Samples (Required on a Fresh Clone for the Exhibition Demo)
+
+Generated PDFs, specs, and ground-truth JSON files under `samples/` are **ignored by Git** and are absent on a fresh clone. Install `tools\requirements.txt` into `.venv` and run the deterministic generator:
 
 ```powershell
 python -m venv .venv
@@ -164,6 +167,8 @@ python -m venv .venv
 .venv\Scripts\python.exe tools\generate_samples.py
 .venv\Scripts\python.exe tools\check_consistency.py
 ```
+
+This creates 30 transaction specs, 88 selectable-text PDFs in `samples/demo_clean/`, and 30 ground-truth files in `samples/ground_truth/` (fixed seed `20270128`).
 
 ### Normal Startup and Shutdown
 
@@ -175,6 +180,7 @@ Start LedgerLens from the project root using the canonical loopback-only launche
 
 - Opens on: **`http://127.0.0.1:8000`**
 - Serves both `/api/*` and the built React frontend from `frontend/dist/`.
+- Uploading a file through the UI automatically queues background processing (the `Process` or `Retry` button appears only for unprocessed or retryable failed documents).
 - Optional port override: `--port 8080` or `$env:LEDGERLENS_PORT = "8080"`.
 - **Do not** run `uvicorn --host 0.0.0.0`.
 - **Shutdown:** Press `Ctrl+C` in the terminal running `run_local.py` and wait for Uvicorn to exit.

@@ -45,7 +45,21 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     (kind: ToastKind, title: string, message?: string) => {
       counter.current += 1
       const id = counter.current
-      setToasts((current) => [...current, { id, kind, title, message }])
+      setToasts((current) => {
+        const next = [...current, { id, kind, title, message }]
+        if (next.length > 3) {
+          const evicted = next.slice(0, next.length - 3)
+          for (const item of evicted) {
+            const oldTimer = timers.current.get(item.id)
+            if (oldTimer !== undefined) {
+              clearTimeout(oldTimer)
+              timers.current.delete(item.id)
+            }
+          }
+          return next.slice(next.length - 3)
+        }
+        return next
+      })
       const timer = setTimeout(() => dismiss(id), 6000)
       timers.current.set(id, timer)
     },
@@ -57,7 +71,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-[70] flex w-full max-w-sm flex-col gap-2">
+      <div className="pointer-events-none fixed bottom-4 left-4 right-4 z-[70] flex flex-col gap-2 sm:left-auto sm:w-full sm:max-w-sm">
         {toasts.map((toast) => {
           const Icon = toast.kind === 'success' ? CheckCircle2 : toast.kind === 'error' ? XCircle : Info
           return (

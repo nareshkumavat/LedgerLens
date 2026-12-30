@@ -11,19 +11,26 @@
 ## Pre-Demo Setup (Before Evaluators Arrive)
 
 1. Confirm the repository is built and tested (see [`README.md`](../README.md)).
-2. Reset only the isolated demo environment (optional, if starting clean):
+2. **On a fresh clone only** (generated PDFs under `samples/` are Git-ignored and absent after `git clone`), generate and verify the deterministic synthetic samples:
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r tools\requirements.txt
+   .venv\Scripts\python.exe tools\generate_samples.py
+   .venv\Scripts\python.exe tools\check_consistency.py
+   ```
+3. Reset only the isolated demo environment (optional, if starting clean):
    ```powershell
    .\scripts\reset-demo.ps1 -ConfirmDemoReset
    ```
    This script refuses to touch `data/`, `samples/`, or any directory lacking `.ledgerlens-demo-marker.json`.
-3. Start the demo server from the project root:
+4. Start the demo server from the project root:
    ```powershell
    .\scripts\start-demo.ps1
    ```
    - Confirm the banner prints: `URL: http://127.0.0.1:8000`, `Bind address: 127.0.0.1`, and `Demo data dir: ...\demo_data`.
    - To use another port (for example `8080`): `.\scripts\start-demo.ps1 -Port 8080`.
-4. Open **`http://127.0.0.1:8000`** in Chrome/Edge.
-5. Keep File Explorer open to `samples\demo_clean\` so you can pick the exact files smoothly:
+5. Open **`http://127.0.0.1:8000`** in Chrome/Edge.
+6. Keep File Explorer open to `samples\demo_clean\` so you can pick the exact files smoothly without switching directories during the live talk:
    - **Matched set (`TXN-0001`):** `txn_0001_po.pdf`, `txn_0001_grn.pdf`, `txn_0001_invoice.pdf`
    - **Discrepancy set (`TXN-0007`):** `txn_0007_po.pdf`, `txn_0007_grn.pdf`, `txn_0007_invoice.pdf`
 
@@ -60,27 +67,25 @@ Both sets have been verified end-to-end against the real backend API and ReportL
 
 ### Part 2 — Upload & Extraction (~60–90 sec)
 
-- **UI action:** Navigate to **`Documents`** (`/documents`). Upload the three `TXN-0001` PDFs one by one via the upload button (`Upload a document`).
+- **UI action:** Navigate to **`Documents`** (`/documents`). Upload the three `TXN-0001` PDFs one by one via **`Upload a document`**:
   - `txn_0001_po.pdf`
   - `txn_0001_grn.pdf`
   - `txn_0001_invoice.pdf`
-- **API outcome:** Each upload returns `201 Created` (file-signature validated and saved under an opaque random filename in `demo_data/uploads/`).
-- **UI action:** Click **`Process`** on each uploaded document.
-- **API outcome:** `POST /api/documents/{id}/process` returns `202 Accepted` and queues a background job.
+- **API outcome:** Each upload returns `201 Created` (file-signature validated and saved under an opaque random filename in `demo_data/uploads/`), and **the UI automatically triggers `POST /api/documents/{id}/process` (`202 Accepted`)**—you do not need to click a separate `Process` button. (`Process` or `Retry` only appears if a document was left unprocessed or a non-OCR failure occurred.)
 - **Expected visible result:**
   - `txn_0001_po.pdf` → `Purchase Order`, `Awaiting review` (`12` header fields, `4` line items)
   - `txn_0001_grn.pdf` → `Goods Receipt Note`, `Awaiting review` (`13` header fields, `4` line items)
   - `txn_0001_invoice.pdf` → `Supplier Tax Invoice`, `Awaiting review` (`14` header fields, `4` line items)
-- **Optional safe correction demo (if time allows):** Open `txn_0001_grn.pdf` (`Inspect` / Extraction review), explain that `raw`, `normalised`, and `corrected` values are stored separately, and note that native extraction leaves `confidence` empty instead of inventing a score. Avoid altering numeric totals or document numbers right before running the clean match—or use the `received_by` field (e.g., `Stores (Demo) - Dock A`) and click **`Save changes`** so reconciliation stays `Matched`.
+- **Optional safe correction demo (if time allows):** Open `txn_0001_grn.pdf` (`Review` button or `Inspect` → extraction review), explain that `raw`, `normalised`, and `corrected` values are stored separately, and note that native extraction leaves `confidence` empty instead of inventing a score. Avoid altering numeric totals or document numbers right before running the clean match—or use the `received_by` field (e.g., `Stores (Demo) - Dock A`) and click **`Save changes`** so reconciliation stays `Matched`.
 - **Evaluator note:** *"The extractor never overwrites the original document text or raw values, and it never invents confidence percentages."*
 
 ---
 
 ### Part 3 — Source Evidence Viewer (~45–60 sec)
 
-- **UI action:** Open **`Documents` → `txn_0001_invoice.pdf`** extraction review page (`/documents/{id}`).
-- **Action:** Click a field's source-page link (`View source page 1 for ...`). Use **`Zoom in`**, **`Zoom out`**, and **`Reset zoom to fit width`**. (On a multi-page PDF, demonstrate **`Previous page`** / **`Next page`**.)
-- **Expected visible result:** The locally rendered PNG page appears with a rose bounding-box overlay directly on the extracted text/row on page 1.
+- **UI action:** Open **`Documents` → `txn_0001_invoice.pdf`** → **`Review`** (`/documents/{id}`).
+- **Action:** Click a field's source-page button (for example, `View source page 1 for Document number`). Use **`Zoom in`**, **`Zoom out`**, and **`Fit width`**. (On a multi-page PDF, demonstrate **`Previous`** / **`Next`**.)
+- **Expected visible result:** The locally rendered PNG page appears in the Source evidence dialog with a rose bounding-box overlay directly on the extracted text/row on page 1. Press `Escape` or click `×` when finished.
 - **API outcome:** `GET /api/documents/{id}/pages/1` serves a cached PNG rendered by PyMuPDF with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
 - **Evaluator note:** *"Every extracted value keeps its page number and exact coordinates. Reviewers can jump straight back to the original page instead of trusting a black box."*
 
@@ -88,11 +93,11 @@ Both sets have been verified end-to-end against the real backend API and ReportL
 
 ### Part 4 — Clean Matched Transaction (`TXN-0001`) (~60 sec)
 
-- **UI action:** Go to **`Transactions`** → **New transaction** (`/transactions/new`).
-  1. Select `txn_0001_po.pdf` as Purchase Order.
-  2. Notice LedgerLens suggests `txn_0001_grn.pdf` and `txn_0001_invoice.pdf` automatically (`po_reference` matches `PO-2026-1001`).
-  3. Select the GRN and Invoice and create the transaction.
-  4. On the transaction detail page, click **`Reconcile`**.
+- **UI action:** Go to **`Transactions`** → **`New transaction`** (`/transactions/new`).
+  1. Select `txn_0001_po.pdf` in **Purchase Order (PO)**.
+  2. LedgerLens automatically fetches suggestions (`po_reference` matches `PO-2026-1001`) and **auto-selects** `txn_0001_grn.pdf` and `txn_0001_invoice.pdf`.
+  3. Click **`Create transaction`**.
+  4. On the transaction detail page, click **`Run reconciliation`**.
 - **API outcome:** `POST /api/transactions/{id}/reconcile` runs ruleset `v1` (`extractor_version: native-pdf-v1`) synchronously and stores a versioned run.
 - **Expected visible result:**
   - Status badge: **`Matched`**
@@ -105,11 +110,11 @@ Both sets have been verified end-to-end against the real backend API and ReportL
 
 ### Part 5 — Discrepancy Transaction (`TXN-0007`) (~90 sec)
 
-- **UI action:** Upload and process:
+- **UI action:** Go to **`Documents`** and upload (auto-processes in the background):
   - `txn_0007_po.pdf` (`11` fields, `4` line items)
   - `txn_0007_grn.pdf` (`12` fields, `4` line items)
   - `txn_0007_invoice.pdf` (`13` fields, `4` line items)
-- **UI action:** Create a new transaction linking all three `txn_0007_*.pdf` files (PO `PO-2026-1007` automatically suggests the matching GRN and Invoice), then click **`Reconcile`**.
+- **UI action:** Go to **`Transactions`** → **`New transaction`**, select `txn_0007_po.pdf` (LedgerLens auto-selects the matching GRN and Invoice via `PO-2026-1007`), click **`Create transaction`**, then click **`Run reconciliation`**.
 - **Expected visible result:**
   - Status badge: **`Discrepancy`**
   - Findings: **`1` open finding** (`quantity_mismatch` / **`quantity_exceeds_received`**)
@@ -125,6 +130,10 @@ Both sets have been verified end-to-end against the real backend API and ReportL
   - Evidence links point directly to `txn_0007_po.pdf` (page 1), `txn_0007_grn.pdf` (page 1), and `txn_0007_invoice.pdf` (page 1).
 - **Human review (optional 15 sec):** Click the finding → point out **`Mark reviewed`**, **`Accept exception`** (requires a written reason), and **`False positive`**. Explain that LedgerLens keeps the original finding untouched and appends review history.
 - **Evaluator note:** *"A PO-vs-Invoice check would miss this because both say 72. Three-way matching catches that only 69 were accepted on the GRN. We deliberately separate extraction, matching, deterministic Decimal rules, and human review—and we never label a discrepancy as fraud."*
+
+---
+
+*Measured timing note (Phase 2.2 real Chrome rehearsal):* All automated browser steps across Parts A and B complete in **`~13.4s`** total machine execution (`upload/process ~1–2s` per 3-document set, `reconcile ~0.7–1.2s`, `PDF report download ~0.3s`), leaving generous room for narration and questions within the **5–8 minute** slot.
 
 ---
 

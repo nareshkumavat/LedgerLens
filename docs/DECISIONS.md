@@ -461,5 +461,6 @@ If any post-commit disk cleanup step raises `OSError`/`PermissionError`, remaini
   - Pre-access `ensure_contained()` validation does not protect against TOCTOU path replacement by malicious software running as the same OS user.
   - SQLite runs in default `journal_mode=delete` rather than WAL mode.
   - No OCR engine is integrated into the backend yet; scanned PDFs and image uploads remain `requires_ocr`.
-  - No `README.md` exists at the repository root; `docs/DECISIONS.md` and `docs/PROJECT_BRIEF.md` serve as the authoritative technical documentation.
+  - Root `README.md` and `docs/DEMO_RUNBOOK.md` now document installation, architecture, privacy limits, and exhibition demo procedures alongside `docs/DECISIONS.md` and `docs/PROJECT_BRIEF.md`.
+  - No `LICENSE` file exists at the repository root yet.
   - `validate_pdf()` still extracts page 0 native text without capping embedded PDF image object counts inside a valid-dimension PDF.
