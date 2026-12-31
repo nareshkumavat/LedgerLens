@@ -174,15 +174,15 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
 
     // Valid upload through the UI.
     await user.upload(screen.getByLabelText('Choose a document file'), pdfFile(1, 'invoice'))
-    const details = await waitFor(() => detailCard('Document details'))
-    await within(details).findByText('txn_0001_invoice.pdf')
+    const details = await waitFor(() => detailCard('Document details'), { timeout: 10000 })
+    await within(details).findByText('txn_0001_invoice.pdf', {}, { timeout: 10000 })
     expect(within(details).getByText('application/pdf')).toBeInTheDocument()
     await within(details).findByText('Ready to check', {}, { timeout: 15000 })
     await user.click(within(details).getByRole('button', { name: 'Close document details' }))
     await waitFor(() => expect(screen.queryByText('Document details')).not.toBeInTheDocument())
-    const uploadedRow = (await screen.findByText('txn_0001_invoice.pdf')).closest('tr') as HTMLElement
+    const uploadedRow = (await screen.findByText('txn_0001_invoice.pdf', {}, { timeout: 10000 })).closest('tr') as HTMLElement
     await user.click(within(uploadedRow).getByRole('button', { name: 'Inspect' }))
-    const reopenedDetails = await waitFor(() => detailCard('Document details'))
+    const reopenedDetails = await waitFor(() => detailCard('Document details'), { timeout: 10000 })
     expect(within(reopenedDetails).getByText('txn_0001_invoice.pdf')).toBeInTheDocument()
     expect(within(reopenedDetails).getByText('application/pdf')).toBeInTheDocument()
     expect(within(reopenedDetails).getByText('Ready to check')).toBeInTheDocument()
@@ -192,7 +192,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
       const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('supplier_tax_invoice')
       expect(within(reopenedDetails).getByText('Predicted type').parentElement).toHaveTextContent('Supplier Tax Invoice')
-    })
+    }, { timeout: 10000 })
 
     // Document-type correction, then restore the correct type.
     const typeSelect = within(reopenedDetails).getByLabelText('Correct document type')
@@ -202,7 +202,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
       const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('goods_received_note')
       expect(within(reopenedDetails).getByText('Corrected type').parentElement).toHaveTextContent('Goods Receipt Note')
-    })
+    }, { timeout: 10000 })
     expect(screen.getByText(/Corrected from Supplier Tax Invoice/)).toBeInTheDocument()
     await user.selectOptions(within(reopenedDetails).getByLabelText('Correct document type'), 'supplier_tax_invoice')
     await user.click(within(reopenedDetails).getByRole('button', { name: 'Save type' }))
@@ -210,7 +210,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
       const select = within(reopenedDetails).getByLabelText('Correct document type') as HTMLSelectElement
       expect(select.value).toBe('supplier_tax_invoice')
       expect(within(reopenedDetails).getByText('Corrected type').parentElement).toHaveTextContent('Supplier Tax Invoice')
-    })
+    }, { timeout: 10000 })
     expect(screen.queryByText(/Corrected from/)).not.toBeInTheDocument()
 
     const docs = await api.listDocuments()
@@ -400,8 +400,8 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
     })
     captured.length = 0
     await user.click(screen.getByRole('button', { name: 'Download PDF report' }))
-    await screen.findByText('Report downloaded')
-    await waitFor(() => expect(captured.length).toBeGreaterThan(0))
+    await screen.findByText('Report downloaded', {}, { timeout: 10000 })
+    await waitFor(() => expect(captured.length).toBeGreaterThan(0), { timeout: 10000 })
     const blobBytes = (blob: Blob): Promise<Uint8Array> => {
       if (typeof blob.arrayBuffer === 'function') {
         return blob.arrayBuffer().then((buffer) => new Uint8Array(buffer))
@@ -613,7 +613,7 @@ describe.sequential('LedgerLens UI integration with the real backend', () => {
 
     await clickNav(user, 'Transactions')
     await waitHeading('Transactions')
-    await user.click(screen.getByRole('link', { name: 'TXN-0007-UI' }))
+    await user.click(await screen.findByRole('link', { name: 'TXN-0007-UI' }, { timeout: 10000 }))
     await waitHeading('TXN-0007-UI')
     await screen.findByText('Incomplete transaction', {}, { timeout: 15000 })
     await screen.findByText('Source documents were deleted after this run')

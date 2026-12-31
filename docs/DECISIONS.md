@@ -467,8 +467,28 @@ If any post-commit disk cleanup step raises `OSError`/`PermissionError`, remaini
   - Single-user local design with no login/authentication.
   - Startup job recovery and in-process `transaction_lock`/`document_lock`/`run_locks` registries assume a single backend process per SQLite database file (documented in `backend/app/main.py`; not enforced by an OS file lock). Lock dictionaries retain entries for process lifetime (bounded by single-user desktop entity counts; avoids unsafe refcounted eviction races).
   - Pre-access `ensure_contained()` validation does not protect against TOCTOU path replacement by malicious software running as the same OS user.
-  - SQLite runs in default `journal_mode=delete` rather than WAL mode.
-  - No OCR engine is integrated into the backend yet; scanned PDFs and image uploads remain `requires_ocr`.
+  - File-backed SQLite runs in `journal_mode=WAL` with `busy_timeout=15000` (so concurrent reads do not block behind writers); sibling `-wal` / `-shm` files appear alongside `app.db` while open.
+  - Offline OCR (`rapidocr-onnxruntime==1.4.4`) is optional and isolated in a separate `.venv-ocr` environment (~298.5 MB); without `.venv-ocr`, scanned PDFs and image uploads remain `requires_ocr`.
   - Root `README.md` and `docs/DEMO_RUNBOOK.md` now document installation, architecture, privacy limits, and exhibition demo procedures alongside `docs/DECISIONS.md` and `docs/PROJECT_BRIEF.md`.
   - No `LICENSE` file exists at the repository root yet.
   - `validate_pdf()` still extracts page 0 native text without capping embedded PDF image object counts inside a valid-dimension PDF.
+
+---
+
+## 9. Phase 3.3 / 3.3.1 Extraction Generalization & Evaluation Methodology (30 December 2026)
+
+- **Corpus source:** All Phase 3.3 evaluation fixtures (`tools/eval_corpus_gen.py`, `corpus_version = "eval-v1"`) are **independently designed synthetic documents** with fictional entities and checksum-valid fictional GSTINs. Ground truth is derived directly from fixture specs using Python `Decimal` (`ROUND_HALF_UP`), never from LedgerLens extractors. These are **not** real-world supplier accuracy claims.
+- **Layout-family split:** Separated strictly by layout family (not random file splits) to test unseen layout generalization:
+  - `dev` (4 families, 8 docs): `D1_gst_boxed_invoice`, `D2_two_column_po`, `D3_warehouse_grn`, `D4_multipage_gst_invoice`.
+  - `held_out` (3 unseen families, 7 docs): `H1_compact_tally_invoice`, `H2_corporate_po`, `H3_receiving_voucher_grn`.
+- **4-state ground-truth taxonomy (Phase 3.3.1):** Every header field and line-item property is explicitly classified as:
+  1. `expected_present` — printed on the source document and included in the applicable denominator.
+  2. `explicitly_absent` — not printed on the source document (e.g., `D3_warehouse_grn` `ordered_qty`, blank/`-` SKU rows, unprinted `tax_rate` columns); excluded from applicable failure denominators and audited separately for hallucinations (`absent_hallucinated`).
+  3. `not_applicable` — does not apply to that document type (e.g., `quantity` on a GRN, `accepted_qty` on an invoice/PO, `place_of_supply` on PO/GRN).
+  4. `expected_missing` — assigned at evaluation time when an `expected_present` field or property (including properties of missed line-item rows) is missing from extraction output.
+- **Ground-truth correction log:** `D3_warehouse_grn` `ordered_qty` was reclassified from expected to `explicitly_absent` (`not_printed_in_source_document`) because `D3` prints only `Challan Qty` (`received_qty`), `Accepted`, and `Rejected`. No expected value was altered to inflate extraction accuracy.
+- **Strict text & row metrics:**
+  - Row detection (`detected_rows`, `missing_rows`, `extra_rows`) is reported separately from complete row correctness (`complete_exact_rows`, `complete_ws_collapsed_rows`, `complete_financial_rows`).
+  - Property accuracy across **all applicable expected rows** (counting missed rows as `expected_missing`) separates `exact_match`, `exact_raw_match`, `ws_only_diff` (OCR dropped spaces kept visible), and `content_error` (genuine character substitutions or wrong values).
+- **Evidence metrics:** `in_bounds_bbox_coverage` checks only that bbox coordinates lie within original page bounds — it is **not** treated as proof of visual alignment. `visually_verified_alignment` counts only documents/fields actually inspected in Chrome screenshots.
+- **OCR score semantics:** RapidOCR recognition scores (`high>=0.85` vs `low<0.85`) are evaluated across **both** header fields and line-item properties and are never presented as business-value accuracy probabilities.

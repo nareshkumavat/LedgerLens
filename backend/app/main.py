@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from app.database import create_db_engine, create_session_factory, init_db
 from app.errors import AppError
 from app.services.jobs import recover_stale_jobs
 from app.services.storage import Storage
+
+logger = logging.getLogger(__name__)
 
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _PORT_RE = re.compile(r"^[0-9]{1,5}$", re.ASCII)
@@ -268,6 +271,11 @@ class LocalSecurityMiddleware:
         try:
             await self.app(scope, receive, send_with_headers)
         except Exception:
+            logger.exception(
+                "Unhandled error during %s %s",
+                method,
+                scope.get("path", ""),
+            )
             if not response_started:
                 await _send_json_error(
                     send,
@@ -343,6 +351,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception(
+            "Unhandled error during %s %s",
+            request.method,
+            request.url.path,
+            exc_info=exc,
+        )
         return JSONResponse(
             status_code=500,
             content={

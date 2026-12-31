@@ -16,20 +16,25 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+SQLITE_BUSY_TIMEOUT_MS = 15000
+
+
 def create_db_engine(database_url: str) -> Engine:
-    """Create a SQLite engine with foreign-key enforcement switched on."""
+    """Create a SQLite engine with foreign-key enforcement and busy timeout."""
     connect_args = {}
     if database_url.startswith("sqlite"):
         # FastAPI may run a background task on a different thread.
         connect_args["check_same_thread"] = False
+        connect_args["timeout"] = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     engine = create_engine(database_url, connect_args=connect_args)
 
     if database_url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
-        def _enable_foreign_keys(dbapi_connection, _connection_record):
+        def _configure_sqlite(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             finally:
                 cursor.close()
 
@@ -131,11 +136,24 @@ def ensure_active_job_unique_index(engine: Engine) -> int:
     return deduplicated
 
 
+def _enable_wal_mode(engine: Engine) -> None:
+    """Switch file-backed SQLite databases to WAL mode so readers never block behind writers."""
+    if engine.dialect.name != "sqlite":
+        return
+    db_name = engine.url.database or ""
+    if not db_name or db_name == ":memory:" or "mode=memory" in str(engine.url):
+        return
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+        connection.commit()
+
+
 def init_db(engine: Engine) -> None:
     """Create all tables and required indexes. Safe to call on every start."""
     # Importing the models package registers every table on Base.metadata.
     from app import models as _models  # noqa: F401
 
+    _enable_wal_mode(engine)
     if inspect(engine).has_table("jobs"):
         _deduplicate_active_jobs(engine)
     Base.metadata.create_all(bind=engine)
