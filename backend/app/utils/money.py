@@ -99,6 +99,54 @@ def parse_date_dd_mm_yyyy(value: str) -> str | None:
     return parsed.isoformat()
 
 
+_FLEX_DATE_FORMATS = (
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%d.%m.%Y",
+    "%Y-%m-%d",
+    "%d %b %Y",
+    "%d-%b-%Y",
+    "%d %B %Y",
+    "%d-%B-%Y",
+    "%d/%b/%Y",
+)
+
+
+_COMPACT_TEXT_DATE_RE = re.compile(
+    r"^(\d{1,2})[\s\-/]*([A-Za-z]{3,9})[\s\-/]*(\d{4})$"
+)
+
+
+def parse_date_flexible(value: str) -> str | None:
+    """Convert common Indian and ISO date formats to YYYY-MM-DD.
+
+    Rejects invalid calendar dates (e.g. 31/02/2026) and ambiguous short-year
+    strings rather than guessing.
+    """
+    text = " ".join(str(value or "").strip().split())
+    if not text:
+        return None
+    for fmt in _FLEX_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    match = _COMPACT_TEXT_DATE_RE.fullmatch(text)
+    if match:
+        rebuilt = f"{match.group(1)} {match.group(2)} {match.group(3)}"
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                return datetime.strptime(rebuilt, fmt).date().isoformat()
+            except ValueError:
+                continue
+    return None
+
+
+def strip_currency_prefix(text: str) -> str:
+    """Strip a single leading INR / Rs. / ₹ prefix when parsing printed amounts."""
+    return _CURRENCY_PREFIX_RE.sub("", str(text or "").strip()).strip()
+
+
 def normalize_document_number(value: str) -> str:
     """Normalise a document number for duplicate lookup (letters and digits only)."""
     return re.sub(r"[^A-Z0-9]", "", str(value).upper())
@@ -106,4 +154,5 @@ def normalize_document_number(value: str) -> str:
 
 def is_plain_money_text(text: str) -> bool:
     """True when the text looks like a printed money value such as 1,25,000.00."""
-    return bool(_MONEY_RE.match(text.strip())) and "." in text
+    cleaned = strip_currency_prefix(text)
+    return bool(_MONEY_RE.match(cleaned)) and "." in cleaned

@@ -81,7 +81,11 @@ def extract_structured(pages: list[PageText], doc_type: str) -> StructuredExtrac
     page_fragments = [(page, fragments_from_page(page)) for page in pages]
     page_by_number = {page.number: page for page in pages}
     layouts = [
-        detect_layout(fragments, y_tolerance=7.0 if page.method == "ocr" else 2.5)
+        detect_layout(
+            fragments,
+            y_tolerance=7.0 if page.method == "ocr" else 2.5,
+            doc_type=doc_type,
+        )
         for page, fragments in page_fragments
     ]
     main_layout = next((layout for layout in layouts if layout is not None), None)
